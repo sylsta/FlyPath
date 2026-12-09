@@ -5722,8 +5722,16 @@ class FlyPathDialog(SurveyLifecycleMixin, WebsiteSyncLifecycleMixin, OrbitMixin,
         # folder named by an MTP URL, the copy goes through the MTP client in
         # controller_storage (same (ok, detail) result as the PowerShell copy
         # below). Windows Shell paths keep the original PowerShell copy.
+        wpd_error = None
         if sys.platform != 'win32' or controller_storage.is_mtp_url(rc_dir):
-            return controller_storage.copy_kmz_to_mtp(rc_dir, uuid_name, tmp_kmz)
+            ok, detail = controller_storage.copy_kmz_to_mtp(rc_dir, uuid_name, tmp_kmz)
+            # On Windows, a folder found by WPD ("wpd:/DJI RC 2/...") is also
+            # a Windows Shell path ("DJI RC 2\..."): when the WPD copy fails,
+            # the original PowerShell copy below gets a second try with it.
+            shell_path = controller_storage.shell_path_for_location(rc_dir)
+            if ok or sys.platform != 'win32' or not shell_path:
+                return ok, detail
+            wpd_error, rc_dir = detail, shell_path
         ps_exe = os.path.join(
             os.environ.get('SystemRoot', r'C:\Windows'),
             r'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -5735,7 +5743,11 @@ class FlyPathDialog(SurveyLifecycleMixin, WebsiteSyncLifecycleMixin, OrbitMixin,
         ps_parts = ', '.join("'" + p.replace("'", "''") + "'" for p in parts)
         nav      = self._mtp_nav_fragment(ps_parts)
 
-        return self._mtp_copy_kmz(ps_exe, nav, tmp_dir, uuid_name, tmp_kmz)
+        ok, detail = self._mtp_copy_kmz(ps_exe, nav, tmp_dir, uuid_name, tmp_kmz)
+        if not ok and wpd_error:
+            # Both ways failed: show both reasons, WPD's first.
+            detail = f'{wpd_error}\n\nThe PowerShell copy failed too:\n{detail}'
+        return ok, detail
 
     @staticmethod
     def _mtp_nav_fragment(ps_parts):

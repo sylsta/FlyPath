@@ -16,10 +16,31 @@ Status legend: **tested on RC** = checked by hand with a real controller;
 
 ### Planned
 
-- Windows: use the new WPD library in FlyPath (Detect RC, Send to DJI RC,
-  Send to DJI RC Plus), with the original PowerShell code as the fallback,
-  and remove `extra_packages/vendor/comtypes`.
 - CI: keep `pyflakes` and `bandit` green with the code in `extra_packages/`.
+
+### Changed — Windows uses WPD first, PowerShell as the fallback
+
+- **Detect RC** on Windows scans the RC through WPD and names the waypoint
+  folder `wpd:/<device>/<storage>/Android/.../waypoint`; when WPD is not
+  available, sees no RC or no waypoint folder, the original PowerShell scan
+  runs as before.
+- **Send to DJI RC** on Windows writes the KMZ through WPD (safe replace) for
+  a folder found by WPD; if that fails, the original PowerShell copy is tried
+  with the same folder as a Windows Shell path (`DJI RC 2\...`), and both
+  reasons are shown if it fails too. Folders picked with **Locate…** are
+  Windows Shell paths and keep the PowerShell copy.
+- **Send to DJI RC Plus (Pilot 2)** on Windows copies through WPD; when WPD
+  finds no controller or no Download folder, the PowerShell copy runs.
+- **Crash guard**: each WPD session writes a marker file in the temporary
+  folder (`flypath-wpd-session`), removed when the session ends, also after a
+  Python error. If QGIS crashes during a WPD call, the marker stays and
+  FlyPath then uses PowerShell only. Environment variable `FLYPATH_MTP`
+  (QGIS > Settings > Options > System > Environment): `powershell` never uses
+  WPD; `wpd` always does, even after a crash. Deleting the marker file also
+  turns WPD back on.
+- MTP clients are now always closed after each operation (`_MtpSession`).
+- `extra_packages/vendor/comtypes` removed: nothing uses it any more.
+- Status: unit tested; to be tested on Windows with an RC.
 
 ### Added — Windows MTP library in pure ctypes, with writing
 

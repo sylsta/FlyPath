@@ -73,6 +73,16 @@ class FakeClient:
     def copy_from_device_to_exact(self, device, src, dst):
         Path(dst).write_bytes(self.tree[device][src.strip('/')])
 
+    def copy_to_device(self, src, device, dst, overwrite=False):
+        # Only the WPD client writes itself; the Linux backends use commands.
+        assert self.backend == 'wpd'
+        if not overwrite and dst in self.tree[device]:
+            raise FileExistsError(dst)
+        self.tree[device][dst] = Path(src).read_bytes()
+
+    def close(self):
+        self.closed = True
+
 
 def _rc_tree():
     tree = {
@@ -289,9 +299,123 @@ def test_library_picks_kioclient_for_plasma_6(linux, monkeypatch):
     assert module.kio_client() == 'kioclient'
 
 
-def test_no_mtp_client_outside_linux(monkeypatch):
-    """Windows is not wired to the MTP library yet: it keeps the original
-    PowerShell code, so no MTP module is loaded there."""
+def test_mtp_module_per_system(monkeypatch, tmp_path):
+    """Linux gets the KIO/gvfs library, Windows the WPD one unless WPD is
+    switched off (FLYPATH_MTP=powershell) or the last WPD session crashed;
+    FLYPATH_MTP=wpd overrides the crash marker; other systems get none."""
+    marker = tmp_path / 'marker'
+    monkeypatch.setattr(cs, '_WPD_SESSION_MARKER', str(marker))
+    monkeypatch.delenv('FLYPATH_MTP', raising=False)
+    monkeypatch.setattr(cs.sys, 'platform', 'linux')
+    assert cs._mtp_module().__name__.endswith('mtp_access_kio_gvfs')
     monkeypatch.setattr(cs.sys, 'platform', 'win32')
+    assert cs._mtp_module().__name__.endswith('mtp_access_windows')
+    marker.write_text('crashed')
+    assert cs._mtp_module() is None and 'did not end' in cs._wpd_disabled()
+    monkeypatch.setenv('FLYPATH_MTP', 'wpd')
+    assert cs._mtp_module() is not None
+    marker.unlink()
+    monkeypatch.setenv('FLYPATH_MTP', 'powershell')
     assert cs._mtp_module() is None
-    assert cs._mtp_client() is None
+    monkeypatch.setattr(cs.sys, 'platform', 'darwin')
+    assert cs._mtp_module() is None and cs._mtp_client() is None
+
+
+@pytest.fixture
+def windows(monkeypatch, tmp_path):
+    """Pretend to be Windows, with the crash marker in a test folder."""
+    monkeypatch.setattr(cs.sys, 'platform', 'win32')
+    monkeypatch.setattr(cs, '_WPD_SESSION_MARKER', str(tmp_path / 'marker'))
+    monkeypatch.delenv('FLYPATH_MTP', raising=False)
+    return tmp_path / 'marker'
+
+
+def test_windows_detect_rc_uses_wpd_and_ends_the_session(windows, monkeypatch):
+    """Detect RC on Windows answers from WPD with a wpd:/ location, closes the
+    client, removes the session marker, and never starts PowerShell."""
+    client = FakeClient('wpd', {'DJI RC 2': _rc_tree()})
+    seen = []
+
+    def make_client():
+        seen.append(windows.exists())      # the marker exists during the session
+        return client
+
+    monkeypatch.setattr(cs, '_mtp_client', make_client)
+    monkeypatch.setattr(cs, '_run', lambda *a, **k: pytest.fail('PowerShell must not run'))
+    status, location, missions, _ = cs.list_rc_missions()
+    assert (status, location) == ('ok', 'wpd:/DJI RC 2/' + WAYPOINT)
+    assert [m['uuid'] for m in missions] == [NEW, OLD]
+    assert seen == [True] and client.closed and not windows.exists()
+    assert cs.shell_path_for_location(location) == 'DJI RC 2\\' + WAYPOINT.replace('/', '\\')
+    assert cs.shell_path_for_location('mtp:/DJI RC 2/x') is None
+
+
+def test_windows_detect_rc_falls_back_to_powershell(windows, monkeypatch):
+    """No WPD device (or WPD off): the original PowerShell scan runs."""
+    _use(monkeypatch, None)
+
+    class Ran(Exception):
+        pass
+
+    def run(*_args, **_kwargs):
+        raise Ran()
+
+    monkeypatch.setattr(cs, '_run', run)
+    status, _path, _missions, detail = cs.list_rc_missions()
+    assert status == 'error' and 'PowerShell' in detail     # the PowerShell branch ran
+    assert not windows.exists()
+
+
+def test_session_marker_survives_only_a_crash(windows, monkeypatch):
+    """A Python error inside a session still removes the marker; only a
+    process crash (simulated: marker left) disables WPD next time."""
+
+    def broken():
+        raise ValueError('boom')
+
+    monkeypatch.setattr(cs, '_mtp_client', lambda: FakeClient('wpd', {}))
+    with pytest.raises(ValueError):
+        with cs._MtpSession():
+            broken()
+    assert not windows.exists() and cs._wpd_disabled() is None
+    windows.write_text('left by a crash')
+    assert cs._wpd_disabled() is not None
+    assert cs._MtpSession().guarded is False      # no WPD session at all now
+
+
+def test_windows_replace_mission_through_wpd(windows, monkeypatch):
+    """Send to DJI RC on Windows: the WPD client writes the KMZ itself
+    (overwrite = safe replace), no command is run."""
+    client = FakeClient('wpd', {'DJI RC 2': _rc_tree()})
+    _use(monkeypatch, client)
+    monkeypatch.setattr(cs.subprocess, 'run', lambda *a, **k: pytest.fail('no command on Windows'))
+    kmz = _kmz_file()
+    try:
+        location = 'wpd:/DJI RC 2/' + WAYPOINT
+        assert cs.copy_kmz_to_mtp(location, OLD, kmz) == (True, OLD)
+        assert client.tree['DJI RC 2'][WAYPOINT + '/%s/%s.kmz' % (OLD, OLD)] == b'new mission'
+        ok, detail = cs.copy_kmz_to_mtp(location, '44444444-4444-4444-4444-444444444444', kmz)
+        assert not ok and 'UUID folder not found' in detail
+    finally:
+        os.remove(kmz)
+    assert not windows.exists()
+
+
+def test_windows_pilot2_uses_wpd_then_powershell(windows, monkeypatch):
+    """Pilot 2 on Windows: WPD copies when it finds the RC Plus; with no
+    controller seen by WPD, the PowerShell copy runs instead."""
+    device = 'DJI RC Plus 2'
+    client = FakeClient('wpd', {device: _rc_tree()})
+    _use(monkeypatch, client)
+    kmz = _kmz_file()
+    try:
+        assert cs.send_to_pilot2_download([('Survey.kmz', kmz)], '')[0] == cs.PILOT2_OK
+        assert client.tree[device][STORAGE + '/Download/Survey.kmz'] == b'new mission'
+
+        _use(monkeypatch, FakeClient('wpd', {'Pixel 9': {}}))
+        # _run returns (result, its temporary folder), which the caller deletes.
+        monkeypatch.setattr(cs, '_run', lambda *a, **k: (subprocess.CompletedProcess([], 0, 'OK', ''),
+                                                         tempfile.mkdtemp()))
+        assert cs.send_to_pilot2_download([('Other.kmz', kmz)], '') == (0, 'OK', '')
+    finally:
+        os.remove(kmz)
