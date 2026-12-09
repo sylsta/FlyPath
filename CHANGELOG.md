@@ -16,13 +16,42 @@ Status legend: **tested on RC** = checked by hand with a real controller;
 
 ### Planned
 
-- Windows: add writing (upload, safe replace, delete) to
-  `extra_packages/mtp_access_windows`, rewritten in pure `ctypes` (no
-  `comtypes`), and use it for Detect RC, Locate…, Send to DJI RC and Send to
-  DJI RC Plus (Pilot 2). The original PowerShell code stays as a fallback.
-- Remove `extra_packages/vendor/comtypes` once the Windows module no longer
-  needs it.
+- Windows: use the new WPD library in FlyPath (Detect RC, Send to DJI RC,
+  Send to DJI RC Plus), with the original PowerShell code as the fallback,
+  and remove `extra_packages/vendor/comtypes`.
 - CI: keep `pyflakes` and `bandit` green with the code in `extra_packages/`.
+
+### Added — Windows MTP library in pure ctypes, with writing
+
+- `extra_packages/mtp_access_windows/mtp_access_windows.py` rewritten in pure
+  `ctypes`: no `comtypes`, no code generated at run time, nothing written next
+  to the module. Same public API as before (and as the Linux library), plus:
+  - `stat()` (is folder, size, modification time);
+  - `copy_to_device(local, device, path, overwrite)`: uploads a file
+    (`CreateObjectWithPropertiesAndData`, stream `Write`, `Commit`). With
+    `overwrite`, a **safe replace**: the new file is uploaded under a
+    temporary name (`<name>.flypath-tmp`) first, then the old file is deleted
+    and the new one renamed (`WPD_OBJECT_ORIGINAL_FILE_NAME`); if the device
+    refuses the rename, the file is uploaded again under its final name and
+    the temporary copy deleted. A failed upload leaves the old file untouched;
+  - `delete(device, path)`;
+  - `close()` releases every COM object; devices with the same name get
+    " (2)", " (3)"... instead of hiding each other.
+- Every COM call goes through one helper (`_ComPtr`), with each vtable slot
+  and signature written once, next to its Windows SDK header declaration.
+  Interface pointers are released exactly once; strings and PROPVARIANTs
+  allocated by Windows are freed (CoTaskMemFree, PropVariantClear).
+- `tests/test_windows_mtp.py`: runs the module on any OS against fake WPD COM
+  objects (real vtables of ctypes callbacks, method order from the SDK
+  headers), including leak checks: every COM object released, every
+  allocation freed. These tests found a bug before any Windows run (a
+  released pointer read after being cleared).
+- `tools/check_mtp_windows.py`: standalone check against a real RC, outside
+  QGIS (a crash then only stops the script, and its last line names the
+  call). Read-only by default; `--write` adds two harmless writes: a test
+  file in Download (upload, read back, delete) and one mission re-sent with
+  the same bytes (safe replace).
+- Status: unit tested (fake COM); to be tested on Windows with an RC.
 
 ### Changed — make the MTP layer OS-neutral and document it
 
