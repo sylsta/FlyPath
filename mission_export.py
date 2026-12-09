@@ -130,9 +130,16 @@ def replace_controller(waypoint_path, uuid, settings, waypoints, mission_name,
                        mtp_copy=None, use_mtp=None):
     """Replace one RC slot, using a direct write or the supplied MTP copier.
 
-    `use_mtp` forces the MTP copier (True) or the direct write (False); by
-    default a folder on disk is written directly. A folder inside a Linux
-    gvfs MTP mount is on disk, but must still go through the copier."""
+    `mtp_copy(waypoint_path, uuid, kmz_path, temp_dir)` copies an assembled
+    KMZ to the RC and returns (ok, detail).
+
+    `use_mtp` (mtp-access branch) chooses between the two:
+      * None (default, the original behaviour): a folder on disk is written
+        directly, anything else goes through `mtp_copy`;
+      * True: always go through `mtp_copy`. Needed for a folder inside a
+        Linux gvfs MTP mount, which is a folder on disk but cannot be
+        written directly (MTP cannot rewrite a file in place);
+      * False: always write directly."""
     if use_mtp is None:
         use_mtp = not os.path.isdir(waypoint_path)
     if not use_mtp:

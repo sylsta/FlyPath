@@ -5656,6 +5656,12 @@ class FlyPathDialog(SurveyLifecycleMixin, WebsiteSyncLifecycleMixin, OrbitMixin,
         # Keep the mission's original createTime so its date still matches
         # DJI Fly (DJI keeps the name; only the waypoints change).
         create_ms = target.get('create_ms') or None
+        # The mission goes over MTP (USB) when the waypoint folder is not a
+        # folder on disk (a Windows Shell path such as "DJI RC 2\Internal
+        # shared storage\...", or an mtp:/ or mtp:// URL on Linux), and also
+        # when it is a folder inside a Linux gvfs MTP mount: that one reads
+        # like a folder on disk, but MTP cannot rewrite a file in place, so
+        # writing the KMZ there directly would fail (mtp-access branch).
         is_mtp = (controller_storage.is_mtp_path(self._rc_waypoint_path)
                   or not os.path.isdir(self._rc_waypoint_path))
 
@@ -5670,7 +5676,10 @@ class FlyPathDialog(SurveyLifecycleMixin, WebsiteSyncLifecycleMixin, OrbitMixin,
                     self._rc_waypoint_path, target['uuid'],
                     settings or self._export_settings(),
                     waypoints, mission, create_time_ms=create_ms, heights=heights,
-                    actions=actions, mtp_copy=self._copy_kmz_to_mtp, use_mtp=is_mtp)
+                    actions=actions, mtp_copy=self._copy_kmz_to_mtp,
+                    # Same decision as above, passed on so replace_controller
+                    # does not write a gvfs mount folder directly.
+                    use_mtp=is_mtp)
             except Exception as exc:
                 ok, detail = False, str(exc)
         finally:
@@ -5709,8 +5718,12 @@ class FlyPathDialog(SurveyLifecycleMixin, WebsiteSyncLifecycleMixin, OrbitMixin,
 
     def _copy_kmz_to_mtp(self, rc_dir, uuid_name, tmp_kmz, tmp_dir):
         """Copy an assembled KMZ to its selected MTP mission folder."""
-        if sys.platform != 'win32':
-            return controller_storage.copy_kmz_to_mtp_linux(rc_dir, uuid_name, tmp_kmz)
+        # mtp-access branch: outside Windows, and on any system for a waypoint
+        # folder named by an MTP URL, the copy goes through the MTP client in
+        # controller_storage (same (ok, detail) result as the PowerShell copy
+        # below). Windows Shell paths keep the original PowerShell copy.
+        if sys.platform != 'win32' or controller_storage.is_mtp_url(rc_dir):
+            return controller_storage.copy_kmz_to_mtp(rc_dir, uuid_name, tmp_kmz)
         ps_exe = os.path.join(
             os.environ.get('SystemRoot', r'C:\Windows'),
             r'System32\WindowsPowerShell\v1.0\powershell.exe'

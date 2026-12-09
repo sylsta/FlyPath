@@ -42,18 +42,35 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 
-# KIO daemons and the command-line client that talks to each: Plasma 6 (KF6)
-# ships ``kioclient`` (``kioclient6`` on some distributions), Plasma 5 ``kioclient5``.
+# KDE versions
+# ------------
+# KIO, KDE's file access layer, runs as a daemon (``kiod``) and is driven from
+# the command line by ``kioclient``. Both names changed with KDE Frameworks 6:
+#
+#   Plasma 5 (KF5): daemon ``kiod5``, client ``kioclient5``
+#   Plasma 6 (KF6): daemon ``kiod6``, client ``kioclient`` (installed as
+#                   ``kioclient6`` by some distributions)
+#
+# A client only talks to the daemon of its own version, so the client is chosen
+# from the daemon that is running. Plasma 6 is checked first: it is the current
+# version, and a Plasma 6 system may still have KF5 programs (and kiod5) around.
 _KIO_DAEMONS = (
     ("kiod6", ("kioclient", "kioclient6")),
     ("kiod5", ("kioclient5",)),
 )
-# Client used by the KIO helpers, set by detect_backend().
+
+# The client every KIO helper below runs. detect_backend() sets it; the default
+# keeps the Plasma 5 behaviour of earlier versions of this module.
 _KIOCLIENT = "kioclient5"
 
 
 def kio_client() -> str:
-    """Return the KIO command-line client chosen by :func:`detect_backend`."""
+    """Return the KIO command-line client chosen by :func:`detect_backend`.
+
+    For callers that run their own ``kioclient`` commands (for instance a copy
+    with ``--overwrite``) and must use the client matching the running daemon.
+    Only meaningful once :func:`detect_backend` found the ``kio`` backend.
+    """
     return _KIOCLIENT
 
 
@@ -67,7 +84,11 @@ def detect_backend() -> str | None:
     Returns:
         ``'kio'``, ``'gvfs'``, or ``None`` if no backend is found.
     """
-    # KIO: a kiod process owns the MTP device (kiod6 on Plasma 6, kiod5 on Plasma 5)
+    # KIO: a kiod process owns the MTP device (kiod6 on Plasma 6, kiod5 on
+    # Plasma 5). The first running daemon whose client is installed wins, and
+    # its client becomes the one all KIO helpers use (see _KIO_DAEMONS).
+    # A running daemon without its client (a broken install) is skipped, so
+    # that gvfs can still be tried below.
     global _KIOCLIENT
     for daemon, clients in _KIO_DAEMONS:
         result = subprocess.run(["pgrep", "-a", daemon], capture_output=True, text=True)
@@ -853,6 +874,20 @@ class MTPClient:
             return stat.S_ISDIR(st.st_mode), st.st_size, st.st_mtime
         except (OSError, subprocess.SubprocessError):
             return None
+
+    def stat(self, device: str, path: str) -> tuple[bool, int | None, float | None] | None:
+        """Return (is_dir, size, modification time) of a path on the device.
+
+        Public form of :meth:`_stat`, with the same meaning: ``None`` when the
+        path does not exist or cannot be read; size and time are ``None`` when
+        the backend does not report them. Callers use it to tell folders from
+        files (a folder browser) and to check the size of a file just copied.
+
+        Args:
+            device: Device identifier, as returned by :meth:`list_devices`.
+            path:   Relative path on the device.
+        """
+        return self._stat(device, path)
 
     def walk_files(self, device: str, path: str) -> list[tuple[str, int | None, float | None]]:
         """List the files of a folder and of its sub-folders, without copying them.
