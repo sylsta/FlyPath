@@ -778,8 +778,9 @@ _ROLE_LOADED = 257   # whether this item's children have been fetched yet
 
 class _RcFolderBrowser(QDialog):
     """
-    A folder picker that browses the Windows shell namespace, so it can reach
-    MTP devices (the DJI RC) which the standard folder dialog cannot show.
+    A folder picker that browses the Windows shell namespace (on Linux, the
+    folders plus the MTP devices seen by KIO or gvfs), so it can reach MTP
+    devices (the DJI RC) which the standard folder dialog cannot show.
 
     Children are loaded lazily (one shell scan per expand) via the supplied
     list_children(parts) -> [name, ...] callable.
@@ -5655,10 +5656,11 @@ class FlyPathDialog(SurveyLifecycleMixin, WebsiteSyncLifecycleMixin, OrbitMixin,
         # Keep the mission's original createTime so its date still matches
         # DJI Fly (DJI keeps the name; only the waypoints change).
         create_ms = target.get('create_ms') or None
-        is_mtp = not os.path.isdir(self._rc_waypoint_path)
+        is_mtp = (controller_storage.is_mtp_path(self._rc_waypoint_path)
+                  or not os.path.isdir(self._rc_waypoint_path))
 
         if is_mtp:
-            # Auto-detected MTP device path: copy over USB via Windows Shell.
+            # MTP device: copy over USB (Windows Shell, or KIO/gvfs on Linux).
             QApplication.setOverrideCursor(_WaitCursor)
             self._set_info('Sending the mission to the RC, please wait…')
             QApplication.processEvents()
@@ -5668,7 +5670,7 @@ class FlyPathDialog(SurveyLifecycleMixin, WebsiteSyncLifecycleMixin, OrbitMixin,
                     self._rc_waypoint_path, target['uuid'],
                     settings or self._export_settings(),
                     waypoints, mission, create_time_ms=create_ms, heights=heights,
-                    actions=actions, mtp_copy=self._copy_kmz_to_mtp)
+                    actions=actions, mtp_copy=self._copy_kmz_to_mtp, use_mtp=is_mtp)
             except Exception as exc:
                 ok, detail = False, str(exc)
         finally:
@@ -5707,6 +5709,8 @@ class FlyPathDialog(SurveyLifecycleMixin, WebsiteSyncLifecycleMixin, OrbitMixin,
 
     def _copy_kmz_to_mtp(self, rc_dir, uuid_name, tmp_kmz, tmp_dir):
         """Copy an assembled KMZ to its selected MTP mission folder."""
+        if sys.platform != 'win32':
+            return controller_storage.copy_kmz_to_mtp_linux(rc_dir, uuid_name, tmp_kmz)
         ps_exe = os.path.join(
             os.environ.get('SystemRoot', r'C:\Windows'),
             r'System32\WindowsPowerShell\v1.0\powershell.exe'

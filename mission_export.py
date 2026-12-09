@@ -127,9 +127,15 @@ def replace_folder(waypoint_path, uuid, settings, waypoints, mission_name, *,
 
 def replace_controller(waypoint_path, uuid, settings, waypoints, mission_name,
                        *, create_time_ms=None, heights=None, actions=None,
-                       mtp_copy=None):
-    """Replace one RC slot, using a direct write or the supplied MTP copier."""
-    if os.path.isdir(waypoint_path):
+                       mtp_copy=None, use_mtp=None):
+    """Replace one RC slot, using a direct write or the supplied MTP copier.
+
+    `use_mtp` forces the MTP copier (True) or the direct write (False); by
+    default a folder on disk is written directly. A folder inside a Linux
+    gvfs MTP mount is on disk, but must still go through the copier."""
+    if use_mtp is None:
+        use_mtp = not os.path.isdir(waypoint_path)
+    if not use_mtp:
         return replace_folder(
             waypoint_path, uuid, settings, waypoints, mission_name,
             create_time_ms=create_time_ms, heights=heights, actions=actions)

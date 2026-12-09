@@ -179,9 +179,12 @@ def send_to_pilot2_download(files, copy_helper, *, timeout=90):
     `files` is [(file name, local path)]; `copy_helper` is the PowerShell
     prelude that defines [FlyPathIFO.Op]::CopyTo. Nothing is copied if any of
     the names is already in Download. Returns (exit code, stdout, stderr); the
-    code is one of the PILOT2_* values, -1 on a timeout, or None off Windows."""
+    code is one of the PILOT2_* values, -1 on a timeout, or None where USB
+    copying is not available (neither Windows nor Linux)."""
+    if sys.platform.startswith('linux'):
+        return _linux_send_to_pilot2_download(files, timeout=timeout)
     if sys.platform != 'win32':
-        return None, '', 'Copying to the controller over USB needs Windows.'
+        return None, '', 'Copying to the controller over USB needs Windows or Linux.'
     # "+= ,@(...)" keeps each file as its own entry, even when there is one.
     listing = ''.join(f"$files += ,@('{_ps_text(name)}', '{_ps_text(name[:-4])}', '{_ps_text(path)}')\n"
                       for name, path in files)
@@ -223,7 +226,12 @@ def list_shell_children(parts):
                              for name in os.listdir(gvfs))
             except OSError:
                 pass
+            if sys.platform.startswith('linux'):
+                roots.extend(_linux_mtp_roots(
+                    {root.partition('\0')[0] for root in roots}))
             return roots
+        if is_mtp_url(parts[0]):
+            return _linux_mtp_children(parts)
         path = os.path.join(*parts)
         try:
             return [name for name in sorted(os.listdir(path))
@@ -265,6 +273,8 @@ def _shell_children_script(parts):
 def list_missions_at_path(parts):
     """Return (status, missions) for a selected waypoint folder."""
     if sys.platform != 'win32':
+        if is_mtp_url(parts[0]):
+            return _linux_missions_at_url(_mtp_join(parts))
         return list_missions_from_dir(os.path.join(*parts))
     try:
         result, temp_dir = _run(
@@ -326,6 +336,8 @@ def _missions_at_path_script(parts, temp_dir):
 
 def list_rc_missions():
     """Return status, waypoint path, missions, and detail for an MTP controller."""
+    if sys.platform.startswith('linux'):
+        return _linux_rc_missions()
     if sys.platform != 'win32':
         return 'not_connected', None, [], ''
     try:
@@ -436,3 +448,319 @@ def _rc_list_script(temp_dir):
         f'if ($deviceSeen) {{ exit {_RC_EXIT_DEVICE_NO_WP} }}\n'
         f'exit {_RC_EXIT_NONE}\n'
     )
+
+
+# ── Linux: MTP through KIO (KDE Plasma) or gvfs (GNOME and others) ─────────
+#
+# An MTP controller is reached with extra_packages/mtp_access_kio_gvfs, which
+# drives the desktop's own MTP service: ``kioclient`` on KDE, ``gio`` or the
+# gvfs FUSE mount elsewhere. A waypoint folder is then named by a location:
+#   mtp:/<device>/<storage>/...        KIO
+#   mtp://<host>/<storage>/...         gvfs, reached through gio
+#   /run/user/<uid>/gvfs/mtp:host=...  gvfs FUSE mount (a plain folder)
+# Files are always written with kioclient or gio, never through the FUSE
+# mount: MTP cannot rewrite a file in place, while both tools replace it.
+
+_GVFS_MTP_RE = re.compile(r'/gvfsd?/mtp[^/]*(/|$)')
+_RC_DEVICE_RE = re.compile(r'DJI|\bRC\b')
+_PILOT2_DEVICE_RE = re.compile(r'RC PLUS|RC Pro Enterprise', re.IGNORECASE)
+_MTP_COPY_TIMEOUT = 120
+
+
+def is_mtp_url(location):
+    """True for a KIO (mtp:/...) or gio (mtp://...) MTP location."""
+    return isinstance(location, str) and location.startswith('mtp:/')
+
+
+def is_mtp_path(location):
+    """True when `location` is on an MTP device: a KIO or gio location, or a
+    folder inside a gvfs MTP mount. Such a folder must be written over MTP."""
+    if not location:
+        return False
+    return is_mtp_url(location) or bool(_GVFS_MTP_RE.search(location))
+
+
+def _mtp_join(parts):
+    """Join a browser path whose first part is an MTP location."""
+    rest = '/'.join(part.strip('/') for part in parts[1:] if part.strip('/'))
+    return parts[0].rstrip('/') + '/' + rest if rest else parts[0]
+
+
+def _split_mtp_url(location):
+    """Split a KIO or gio location into (backend, device, relative path)."""
+    if location.startswith('mtp://'):
+        host, _, relative = location[len('mtp://'):].partition('/')
+        return 'gvfs', 'mtp://' + host + '/', relative.strip('/')
+    device, _, relative = location[len('mtp:/'):].lstrip('/').partition('/')
+    return 'kio', device, relative.strip('/')
+
+
+def _mtp_location(client, device, relative):
+    """Location of `relative` on `device`, as given by the MTP client."""
+    relative = relative.strip('/')
+    if client.backend == 'kio':
+        return 'mtp:/' + device + ('/' + relative if relative else '')
+    if device.startswith('mtp://'):
+        return device.rstrip('/') + '/' + relative
+    return os.path.join(device, relative) if relative else device
+
+
+def _linux_mtp_module():
+    """The Linux MTP module shipped in extra_packages, or None."""
+    try:
+        from .extra_packages.mtp_access_kio_gvfs import mtp_access_kio_gvfs as module
+    except ImportError:
+        try:
+            from extra_packages.mtp_access_kio_gvfs import mtp_access_kio_gvfs as module
+        except ImportError:
+            return None
+    return module
+
+
+def _linux_client():
+    """An MTP client for the desktop's MTP service, or None if there is none."""
+    module = _linux_mtp_module()
+    if module is None:
+        return None
+    try:
+        return module.MTPClient()
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def _device_name(client, device):
+    try:
+        return client.get_display_name(device) or device
+    except (OSError, subprocess.SubprocessError):
+        return device
+
+
+def _list(client, device, relative):
+    """Names in a device folder; [] when it is missing or cannot be read."""
+    try:
+        return client.list_folder(device, relative.strip('/'))
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _is_folder(client, device, relative):
+    try:
+        info = client._stat(device, relative.strip('/'))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(info and info[0])
+
+
+def _linux_rc_missions():
+    """Find the DJI Fly waypoint folder on an MTP device and list its missions."""
+    client = _linux_client()
+    if client is None:
+        return 'not_connected', None, [], ''
+    parent = '/'.join(_RC_REL_PARTS[:-1])
+    leaf = _RC_REL_PARTS[-1]
+    device_seen = False
+    try:
+        devices = client.list_devices()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 'error', None, [], f'Could not list the USB devices: {exc}'
+    for device in devices:
+        if _RC_DEVICE_RE.search(_device_name(client, device)):
+            device_seen = True
+        # The waypoint folder sits in a storage ("Internal shared storage"),
+        # or, on some devices, at the root.
+        for storage in [''] + _list(client, device, ''):
+            base = (storage + '/' + parent) if storage else parent
+            if leaf not in _list(client, device, base):
+                continue
+            relative = base + '/' + leaf
+            location = _mtp_location(client, device, relative)
+            status, missions = _linux_missions_at(client, device, relative)
+            if status == 'error':
+                return 'error', location, [], 'Could not read the missions on the RC.'
+            if not missions:
+                return 'no_mission', location, [], ''
+            return 'ok', location, missions, ''
+    return ('no_mission' if device_seen else 'not_connected'), None, [], ''
+
+
+def _linux_missions_at_url(location):
+    """Return (status, missions) for a KIO or gio waypoint folder location."""
+    backend, device, relative = _split_mtp_url(location)
+    client = _linux_client()
+    if client is None or client.backend != backend:
+        return 'error', []
+    return _linux_missions_at(client, device, relative)
+
+
+def _linux_missions_at(client, device, relative):
+    """Return (status, missions) for a waypoint folder on an MTP device."""
+    if client.backend != 'kio' and not device.startswith('mtp://'):
+        # A gvfs FUSE mount: read it as a folder.
+        return list_missions_from_dir(os.path.join(device, relative))
+    entries = _list(client, device, relative)
+    preview = (set(_list(client, device, relative + '/map_preview'))
+               if 'map_preview' in entries else None)
+    temp_dir = tempfile.mkdtemp(prefix='flypath_')
+    try:
+        missions = []
+        for uuid in entries:
+            if not _UUID_RE.match(uuid) or (preview is not None and uuid not in preview):
+                continue
+            kmz = os.path.join(temp_dir, uuid + '.kmz')
+            try:
+                client.copy_from_device_to_exact(
+                    device, f'{relative}/{uuid}/{uuid}.kmz', kmz)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            metadata = _read_kmz_meta(kmz) if os.path.exists(kmz) else (0, 0, [])
+            missions.append(_mission(uuid, *metadata))
+        missions.sort(key=lambda item: item['create_ms'] or 0, reverse=True)
+        return ('ok' if missions else 'no_mission'), missions
+    except Exception:
+        return 'error', []
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _linux_mtp_roots(known):
+    """Browser roots for the MTP devices the folder roots do not show yet."""
+    client = _linux_client()
+    if client is None:
+        return []
+    roots = []
+    try:
+        devices = client.list_devices()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    for device in devices:
+        location = _mtp_location(client, device, '')
+        if location not in known:
+            roots.append(location + '\0' + _device_name(client, device) + ' (USB)')
+    return roots
+
+
+def _linux_mtp_children(parts):
+    """Child folders of a KIO or gio location, for the folder browser."""
+    backend, device, relative = _split_mtp_url(_mtp_join(parts))
+    client = _linux_client()
+    if client is None or client.backend != backend:
+        return []
+    names = sorted(name for name in _list(client, device, relative)
+                   if not name.startswith('.'))
+    return [name for name in names
+            if _is_folder(client, device, f'{relative}/{name}' if relative else name)]
+
+
+def _mtp_tool(module, kio):
+    """The command that writes to the device: kioclient, or gio for gvfs."""
+    name = module.kio_client() if kio else 'gio'
+    return shutil.which(name)
+
+
+def _mtp_upload(local_path, target, *, overwrite):
+    """Copy a local file to an MTP location or gvfs mount path.
+
+    Returns None on success, or an error message."""
+    module = _linux_mtp_module()
+    if module is None:
+        return 'The Linux MTP module is missing from the plugin.'
+    kio = target.startswith('mtp:/') and not target.startswith('mtp://')
+    tool = _mtp_tool(module, kio)
+    if not tool:
+        return ('Neither kioclient nor gio was found: install KDE\'s kio-extras '
+                'or GNOME\'s gvfs-backends for MTP.')
+    if kio:
+        command = [tool, '--noninteractive'] + (['--overwrite'] if overwrite else [])
+        command += ['copy', local_path, target]
+    else:
+        # gio replaces an existing file unless asked to prompt (-i).
+        command = [tool, 'copy', local_path, target]
+    try:
+        result = subprocess.run(  # nosec B603 - fixed tool, list arguments
+            command, capture_output=True, text=True, timeout=_MTP_COPY_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return 'Copy to the RC timed out. Check the RC is still connected.'
+    except OSError as exc:
+        return f'Copy error: {exc}'
+    if result.returncode != 0:
+        return (f'Copy to the RC failed (exit {result.returncode}).\n'
+                f'{(result.stderr or result.stdout).strip()}')
+    return None
+
+
+def _mtp_size(client, target):
+    """Size of a file on the device, or None when it cannot be read."""
+    try:
+        if is_mtp_url(target):
+            _backend, device, relative = _split_mtp_url(target)
+            info = client._stat(device, relative)
+            return info[1] if info else None
+        return os.path.getsize(target)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def copy_kmz_to_mtp_linux(waypoint_path, uuid, kmz_path):
+    """Replace <waypoint>/<uuid>/<uuid>.kmz on an MTP controller on Linux.
+
+    Returns (True, uuid) on success, or (False, error message)."""
+    client = _linux_client()
+    if client is None:
+        return False, ('No MTP service found. Connect the RC by USB, allow file '
+                       'transfer on it, and press Detect RC again.')
+    folder = waypoint_path.rstrip('/') + '/' + uuid
+    if is_mtp_url(folder):
+        backend, device, relative = _split_mtp_url(folder)
+        if client.backend != backend:
+            return False, 'The RC is no longer reachable at this location. Press Detect RC again.'
+        parent, _, name = relative.rpartition('/')
+        found = name in _list(client, device, parent)
+    else:
+        found = os.path.isdir(folder)
+    if not found:
+        return False, f'UUID folder not found on RC:\n{folder}'
+    target = folder + '/' + uuid + '.kmz'
+    error = _mtp_upload(kmz_path, target, overwrite=True)
+    if error:
+        return False, error
+    size = _mtp_size(client, target)
+    if size is not None and size != os.path.getsize(kmz_path):
+        return False, ('The mission on the RC does not match the one sent '
+                       f'({size} bytes instead of {os.path.getsize(kmz_path)}). Try again.')
+    return True, uuid
+
+
+def _linux_send_to_pilot2_download(files, *, timeout=90):
+    """Linux version of send_to_pilot2_download: same arguments and codes."""
+    del timeout     # each copy has its own time limit
+    client = _linux_client()
+    if client is None:
+        return PILOT2_NO_DEVICE, '', ''
+    try:
+        devices = client.list_devices()
+    except (OSError, subprocess.SubprocessError):
+        devices = []
+    device = next((dev for dev in devices
+                   if _PILOT2_DEVICE_RE.search(_device_name(client, dev))
+                   or _PILOT2_DEVICE_RE.search(dev.replace('_', ' '))), None)
+    if device is None:
+        return PILOT2_NO_DEVICE, '', ''
+    storages = _list(client, device, '')
+    if not storages:
+        return PILOT2_NO_DOWNLOAD, '', ''
+    storage = storages[0]
+    download = next((name for name in _list(client, device, storage)
+                     if name.lower() == 'download'), None)
+    if download is None:
+        return PILOT2_NO_DOWNLOAD, '', ''
+    relative = storage + '/' + download
+    existing = {name.lower() for name in _list(client, device, relative)}
+    for name, _path in files:
+        if name.lower() in existing or name[:-4].lower() in existing:
+            return PILOT2_NAME_TAKEN, name + '\n', ''
+    for name, path in files:
+        error = _mtp_upload(path, _mtp_location(client, device, relative + '/' + name),
+                            overwrite=False)
+        if error:
+            return 33, '', error
+    return PILOT2_OK, 'OK\n', ''

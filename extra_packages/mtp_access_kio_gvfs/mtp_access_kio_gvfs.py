@@ -5,10 +5,11 @@ copyright            : (C) 2022-2026 by Sylvain Théry - UMR 5281 ART-Dev
 email                : sylvain.thery@cnrs.fr
 
 A cross-backend Python module for accessing MTP (Media Transfer Protocol) devices
-on Linux, supporting both KDE (KIO/kiod5) and GNOME (gvfs) environments.
+on Linux, supporting both KDE (KIO/kiod6 or kiod5) and GNOME (gvfs) environments.
 
 Backends:
-    - KIO  : KDE Plasma, files accessed via ``kioclient5`` CLI
+    - KIO  : KDE Plasma, files accessed via the ``kioclient`` (Plasma 6) or
+             ``kioclient5`` (Plasma 5) CLI
     - gvfs : GNOME/GTK, files mounted under /run/user/.../gvfsd/
 
 Usage example::
@@ -41,20 +42,40 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 
+# KIO daemons and the command-line client that talks to each: Plasma 6 (KF6)
+# ships ``kioclient`` (``kioclient6`` on some distributions), Plasma 5 ``kioclient5``.
+_KIO_DAEMONS = (
+    ("kiod6", ("kioclient", "kioclient6")),
+    ("kiod5", ("kioclient5",)),
+)
+# Client used by the KIO helpers, set by detect_backend().
+_KIOCLIENT = "kioclient5"
+
+
+def kio_client() -> str:
+    """Return the KIO command-line client chosen by :func:`detect_backend`."""
+    return _KIOCLIENT
+
+
 def detect_backend() -> str | None:
     """Detect which MTP backend is running on the system.
 
-    Checks KIO (kiod5) first, then gvfs. For gvfs, the daemon
+    Checks KIO (kiod6, then kiod5) first, then gvfs. For gvfs, the daemon
     ``gvfsd-mtp`` may be running even when no device is yet mounted in the
     filesystem — :func:`_gvfs_mtp_mounts` handles mounting automatically.
 
     Returns:
         ``'kio'``, ``'gvfs'``, or ``None`` if no backend is found.
     """
-    # KIO: kiod5 process owns the MTP device
-    result = subprocess.run(["pgrep", "-a", "kiod5"], capture_output=True, text=True)
-    if result.stdout.strip():
-        return "kio"
+    # KIO: a kiod process owns the MTP device (kiod6 on Plasma 6, kiod5 on Plasma 5)
+    global _KIOCLIENT
+    for daemon, clients in _KIO_DAEMONS:
+        result = subprocess.run(["pgrep", "-a", daemon], capture_output=True, text=True)
+        if result.stdout.strip():
+            client = next((name for name in clients if shutil.which(name)), None)
+            if client:
+                _KIOCLIENT = client
+                return "kio"
 
     # gvfs: gvfsd-mtp daemon running, or device already visible in gvfsd dir
     result = subprocess.run(["pgrep", "-a", "gvfsd-mtp"], capture_output=True, text=True)
@@ -83,7 +104,7 @@ def _kio_ls(path: str) -> list[str]:
     Returns:
         List of entry names.
     """
-    result = subprocess.run(["kioclient5", "ls", path], capture_output=True, text=True)
+    result = subprocess.run([_KIOCLIENT, "ls", path], capture_output=True, text=True)
     return [line.strip() for line in result.stdout.splitlines() if line.strip() and line.strip() not in (".", "..")]
 
 
@@ -106,7 +127,7 @@ def _kio_stat_env() -> dict[str, str]:
 
 def _kio_run_stat(kio_path: str) -> subprocess.CompletedProcess:
     """Run ``kioclient5 stat`` with English dates (see _kio_stat_env)."""
-    return subprocess.run(["kioclient5", "stat", kio_path], capture_output=True, text=True, env=_kio_stat_env())
+    return subprocess.run([_KIOCLIENT, "stat", kio_path], capture_output=True, text=True, env=_kio_stat_env())
 
 
 def _kio_is_dir(kio_path: str) -> bool:
@@ -220,7 +241,7 @@ def _kio_copy_into(src_kio: str, dst_local: Path) -> None:
             _kio_copy_into(child_kio, child_local)
         else:
             print(f"  Copying {child_kio} -> {child_local}")
-            subprocess.run(["kioclient5", "copy", child_kio, str(child_local)], check=True)
+            subprocess.run([_KIOCLIENT, "copy", child_kio, str(child_local)], check=True)
 
 
 def _kio_upload_recursive(src_local: Path, dst_kio: str) -> None:
@@ -232,7 +253,7 @@ def _kio_upload_recursive(src_local: Path, dst_kio: str) -> None:
     """
     if src_local.is_file():
         print(f"  Uploading {src_local} -> {dst_kio}")
-        subprocess.run(["kioclient5", "copy", str(src_local), dst_kio], check=True)
+        subprocess.run([_KIOCLIENT, "copy", str(src_local), dst_kio], check=True)
     elif src_local.is_dir():
         for child in src_local.iterdir():
             _kio_upload_recursive(child, f"{dst_kio}/{child.name}")
@@ -697,7 +718,9 @@ class MTPClient:
     def __init__(self):
         self.backend = detect_backend()
         if self.backend is None:
-            raise RuntimeError("No MTP backend detected. Make sure kiod5 (KDE) or gvfsd-mtp (GNOME) is running.")
+            raise RuntimeError(
+                "No MTP backend detected. Make sure kiod6/kiod5 (KDE) or gvfsd-mtp (GNOME) is running."
+            )
         print(f"[MTPClient] Backend detected: {self.backend}")
 
     # ------------------------------------------------------------------
@@ -920,7 +943,7 @@ class MTPClient:
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 print(f"  Copying {kio_src} -> {dst}")
-                subprocess.run(["kioclient5", "copy", kio_src, str(dst)], check=True)
+                subprocess.run([_KIOCLIENT, "copy", kio_src, str(dst)], check=True)
 
         else:  # gvfs
             if device.startswith("mtp://"):
