@@ -1,0 +1,2609 @@
+From 79ab2413c62d9b3ec573facfcb009d43e813fffd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Sylvain=20Th=C3=A9ry?= <sylvain.thery@cnrs.fr>
+Date: Wed, 9 Dec 2026 19:56:09 +0100
+Subject: [PATCH 1/2] Rewrite the Windows MTP library in pure ctypes, with
+ writing
+
+mtp_access_windows no longer needs comtypes: every WPD COM call goes
+through one ctypes helper, each vtable slot and signature written once
+next to its Windows SDK header declaration. Same public API as the Linux
+library, plus stat(), copy_to_device(..., overwrite) and delete().
+
+- copy_to_device with overwrite is a safe replace: upload under a
+  temporary name, delete the old file, rename; if the rename is refused,
+  upload again under the final name. A failed upload leaves the old
+  file untouched.
+- Every interface pointer is released once; strings and PROPVARIANTs
+  allocated by Windows are freed.
+- tests/test_windows_mtp.py runs the module on any OS against fake WPD
+  COM objects (real vtables), with leak checks.
+- tools/check_mtp_windows.py checks the module against a real RC outside
+  QGIS; read-only by default, --write for two harmless writes.
+
+FlyPath does not use the library yet.
+---
+ CHANGELOG.md                                  |   41 +-
+ .../mtp_access_windows/mtp_access_windows.py  | 1453 ++++++++++++-----
+ tests/test_windows_mtp.py                     |  678 ++++++++
+ tools/check_mtp_windows.py                    |  236 +++
+ 4 files changed, 1957 insertions(+), 451 deletions(-)
+ create mode 100644 tests/test_windows_mtp.py
+ create mode 100644 tools/check_mtp_windows.py
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 318d019..2795c98 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -16,14 +16,43 @@ Status legend: **tested on RC** = checked by hand with a real controller;
+ 
+ ### Planned
+ 
+-- Windows: add writing (upload, safe replace, delete) to
+-  `extra_packages/mtp_access_windows`, rewritten in pure `ctypes` (no
+-  `comtypes`), and use it for Detect RC, Locate…, Send to DJI RC and Send to
+-  DJI RC Plus (Pilot 2). The original PowerShell code stays as a fallback.
+-- Remove `extra_packages/vendor/comtypes` once the Windows module no longer
+-  needs it.
++- Windows: use the new WPD library in FlyPath (Detect RC, Send to DJI RC,
++  Send to DJI RC Plus), with the original PowerShell code as the fallback,
++  and remove `extra_packages/vendor/comtypes`.
+ - CI: keep `pyflakes` and `bandit` green with the code in `extra_packages/`.
+ 
++### Added — Windows MTP library in pure ctypes, with writing
++
++- `extra_packages/mtp_access_windows/mtp_access_windows.py` rewritten in pure
++  `ctypes`: no `comtypes`, no code generated at run time, nothing written next
++  to the module. Same public API as before (and as the Linux library), plus:
++  - `stat()` (is folder, size, modification time);
++  - `copy_to_device(local, device, path, overwrite)`: uploads a file
++    (`CreateObjectWithPropertiesAndData`, stream `Write`, `Commit`). With
++    `overwrite`, a **safe replace**: the new file is uploaded under a
++    temporary name (`<name>.flypath-tmp`) first, then the old file is deleted
++    and the new one renamed (`WPD_OBJECT_ORIGINAL_FILE_NAME`); if the device
++    refuses the rename, the file is uploaded again under its final name and
++    the temporary copy deleted. A failed upload leaves the old file untouched;
++  - `delete(device, path)`;
++  - `close()` releases every COM object; devices with the same name get
++    " (2)", " (3)"... instead of hiding each other.
++- Every COM call goes through one helper (`_ComPtr`), with each vtable slot
++  and signature written once, next to its Windows SDK header declaration.
++  Interface pointers are released exactly once; strings and PROPVARIANTs
++  allocated by Windows are freed (CoTaskMemFree, PropVariantClear).
++- `tests/test_windows_mtp.py`: runs the module on any OS against fake WPD COM
++  objects (real vtables of ctypes callbacks, method order from the SDK
++  headers), including leak checks: every COM object released, every
++  allocation freed. These tests found a bug before any Windows run (a
++  released pointer read after being cleared).
++- `tools/check_mtp_windows.py`: standalone check against a real RC, outside
++  QGIS (a crash then only stops the script, and its last line names the
++  call). Read-only by default; `--write` adds two harmless writes: a test
++  file in Download (upload, read back, delete) and one mission re-sent with
++  the same bytes (safe replace).
++- Status: unit tested (fake COM); to be tested on Windows with an RC.
++
+ ### Changed — make the MTP layer OS-neutral and document it
+ 
+ - `controller_storage.py`: the Linux-only MTP functions (`_linux_*`) become
+diff --git a/extra_packages/mtp_access_windows/mtp_access_windows.py b/extra_packages/mtp_access_windows/mtp_access_windows.py
+index 4ba1f8f..666a714 100644
+--- a/extra_packages/mtp_access_windows/mtp_access_windows.py
++++ b/extra_packages/mtp_access_windows/mtp_access_windows.py
+@@ -1,581 +1,1144 @@
+ """
+ mtp_access_windows.py
+ =====================
+-MTP device access on Windows via the native WPD (Windows Portable Devices) COM API.
+-Uses comtypes.client.GetModule to load interfaces from portabledeviceapi.dll,
+-with raw vtable calls for methods whose [out] parameters comtypes mishandles.
++MTP device access on Windows through the native WPD (Windows Portable Devices)
++COM API, in pure ``ctypes``: no comtypes, no generated code, nothing written next
++to this module at run time.
++
++Public API (same as mtp_access_kio_gvfs.MTPClient, plus writing)::
+ 
+-Public API (same as mtp_access_kio_gvfs.MTPClient):
+     client = MTPClient()
+-    client.list_devices()                           -> ['Pixel 9']
+-    client.get_display_name('Pixel 9')              -> 'Pixel 9'
+-    client.list_folder('Pixel 9', '')               -> ['Internal storage']
+-    client.list_folder('Pixel 9', 'Internal storage/DCIM') -> [...]
+-    client.copy_from_device_to_exact('Pixel 9', 'Internal storage/...', r'C:\\tmp\\...')
+-    client.get_modification_time('Pixel 9', 'Internal storage/.../itinerary.gpx') -> 1764950100.0
++    client.list_devices()                           -> ['DJI RC 2']
++    client.get_display_name('DJI RC 2')             -> 'DJI RC 2'
++    client.list_folder('DJI RC 2', '')              -> ['Internal shared storage']
++    client.list_folder('DJI RC 2', 'Internal shared storage/DCIM') -> [...]
++    client.stat('DJI RC 2', 'Internal shared storage/DCIM')        -> (True, None, 1764950100.0)
++    client.copy_from_device_to_exact('DJI RC 2', 'Internal shared storage/...', r'C:\\tmp\\...')
++    client.get_modification_time('DJI RC 2', 'Internal shared storage/.../a.kmz') -> 1764950100.0
++    client.copy_to_device(r'C:\\tmp\\a.kmz', 'DJI RC 2', 'Internal shared storage/.../a.kmz',
++                          overwrite=True)
++    client.delete('DJI RC 2', 'Internal shared storage/.../old.kmz')
++    client.close()
++
++How COM is reached without comtypes
++-----------------------------------
++A COM object is a pointer to a structure whose first field points to a table of
++function pointers, the *vtable*. Every interface starts with the three IUnknown
++methods (slot 0 QueryInterface, 1 AddRef, 2 Release), followed by its own
++methods in the order of its declaration in the Windows SDK headers
++(PortableDeviceApi.h, PortableDeviceTypes.h, objidl.h). A method is called by
++reading its address from the vtable and calling it with the object pointer as
++first argument. ``_ComPtr`` below does exactly that; the slot numbers are the
++``_SLOT_*`` constants, each with the header declaration it comes from.
++
++Getting a slot number or an argument type wrong does not raise a Python
++exception: it crashes the process. Every slot and signature is therefore
++written once, next to its header declaration, and nowhere else.
++
++Memory rules followed throughout:
++  * every interface pointer received is released exactly once (``_ComPtr``
++    is a context manager, and ``release()`` is idempotent);
++  * every string the API allocates (device ids, object ids, cookies) is freed
++    with CoTaskMemFree;
++  * every PROPVARIANT filled by the API is cleared with PropVariantClear;
++  * PROPVARIANTs FlyPath builds itself point to Python-owned buffers and are
++    never cleared: IPortableDeviceValues::SetValue and
++    IPortableDevicePropVariantCollection::Add copy the value they are given.
++
++Threads: COM must be initialised in every thread that uses it, and an
++MTPClient must be created and used in one thread. MTPClient() initialises COM
++for the calling thread when needed (see _co_initialize); thread_init() and
++thread_done() remain for callers that manage worker threads themselves.
+ """
+ 
++from __future__ import annotations
++
+ import ctypes
++import functools
+ import os
+-from ctypes import byref, c_ulong, c_wchar_p
++import uuid as _uuid
++from collections import namedtuple
++from ctypes import (
++    POINTER,
++    Structure,
++    Union,
++    byref,
++    c_double,
++    c_int32,
++    c_ubyte,
++    c_uint16,
++    c_uint32,
++    c_uint64,
++    c_void_p,
++    c_wchar_p,
++)
+ from pathlib import Path
+ 
+-import comtypes
+-import comtypes.client
+-from comtypes import GUID, COMError
+-
+ # ---------------------------------------------------------------------------
+-# Load WPD type library — comtypes generates interface wrappers automatically
++# Basic COM types
+ # ---------------------------------------------------------------------------
+-# Windows is not always installed in C:\Windows: use %SystemRoot%
+-_SYSTEM32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+-_wpd = comtypes.client.GetModule(os.path.join(_SYSTEM32, "portabledeviceapi.dll"))
+-_wpd_types = comtypes.client.GetModule(os.path.join(_SYSTEM32, "portabledevicetypes.dll"))
++# Fixed-size integer types are used everywhere instead of c_ulong & co: DWORD
++# and ULONG are 32 bits on Windows, while c_ulong is 64 bits on Linux, where
++# the unit tests of this module run against fake COM objects.
+ 
+-IPortableDeviceManager = _wpd.IPortableDeviceManager
+-IPortableDevice = _wpd.IPortableDevice
+-IPortableDeviceContent = _wpd.IPortableDeviceContent
+-IPortableDeviceProperties = _wpd.IPortableDeviceProperties
+-IPortableDeviceValues = _wpd.IPortableDeviceValues
++HRESULT = c_int32               # signed: failures are negative
++S_OK = 0
++S_FALSE = 1                     # "succeeded, but not entirely" (see each use)
++RPC_E_CHANGED_MODE = -0x7FFEFEFA  # 0x80010106: COM already set up in another mode
++COINIT_APARTMENTTHREADED = 0x2
++CLSCTX_INPROC_SERVER = 0x1
++STGM_READ = 0x0
++STGC_DEFAULT = 0x0
++PORTABLE_DEVICE_DELETE_NO_RECURSION = 0x0
++WPD_DEVICE_OBJECT_ID = "DEVICE"     # the root object of every WPD device
+ 
+-# ---------------------------------------------------------------------------
+-# CLSIDs
+-# ---------------------------------------------------------------------------
+-CLSID_PortableDeviceManager = GUID("{0AF10CEC-2ECD-4B92-9581-34F6AE0637F3}")
+-CLSID_PortableDevice = GUID("{728A21C5-3D9E-48D7-9810-864848F0F404}")
+-CLSID_PortableDeviceValues = GUID("{0C15D503-D017-47CE-9016-7B3F978721CC}")
++_CHUNK = 256 * 1024             # read/write block when the device suggests none
+ 
+-# ---------------------------------------------------------------------------
+-# WPD constants
+-# ---------------------------------------------------------------------------
+-WPD_DEVICE_OBJECT_ID = "DEVICE"
+-_FMTID_OBJECT = GUID("{EF6B490D-5CD8-437A-AFFC-DA8B60EE4A3C}")
+-WPD_OBJECT_NAME_PID = 4
+-WPD_OBJECT_CONTENT_TYPE_PID = 7
+-WPD_OBJECT_DATE_MODIFIED_PID = 19
+-WPD_OBJECT_SIZE_PID = 11
+-WPD_CONTENT_TYPE_FOLDER = GUID("{27E2E392-A111-48E0-AB0C-E17705A05F85}")
+-WPD_CONTENT_TYPE_FUNCTIONAL = GUID("{99ED0160-17FF-4C44-9D98-1D7A6F941921}")
+-_FMTID_RESOURCE = GUID("{E81E79BE-34F0-41BF-B53F-F1A06AE87842}")
+-WPD_RESOURCE_DEFAULT_PID = 0
+-STGM_READ = 0x00000000
+-_CHUNK = 256 * 1024  # 256 KB
+ 
++class WPDError(OSError):
++    """A WPD/COM call failed. ``hresult`` holds the unsigned HRESULT.
+ 
+-# ---------------------------------------------------------------------------
+-# PROPERTYKEY — use the type generated by comtypes from the typelib
+-# ---------------------------------------------------------------------------
+-def _find_pk_type(mod):
+-    for name in ("_tagpropertykey", "tagPROPERTYKEY", "PROPERTYKEY", "_PROPERTYKEY"):
+-        t = getattr(mod, name, None)
+-        if t is not None:
+-            return t
++    A subclass of OSError, so callers that already handle I/O errors (FlyPath
++    does) handle WPD failures too."""
+ 
+-    class _PK(ctypes.Structure):
+-        _fields_ = [("fmtid", GUID), ("pid", c_ulong)]
++    def __init__(self, hresult: int, what: str):
++        self.hresult = hresult & 0xFFFFFFFF
++        super().__init__(f"{what} failed (HRESULT 0x{self.hresult:08X})")
+ 
+-    return _PK
+ 
++class GUID(Structure):
++    """The Windows GUID structure (16 bytes, first three fields little-endian)."""
+ 
+-_PK = _find_pk_type(_wpd)
++    _fields_ = [("Data1", c_uint32), ("Data2", c_uint16), ("Data3", c_uint16), ("Data4", c_ubyte * 8)]
+ 
+ 
+-def _pk(fmtid, pid):
+-    k = _PK()
+-    k.fmtid = fmtid
+-    k.pid = pid
+-    return k
++def guid(text: str) -> GUID:
++    """Build a GUID from its usual text form. uuid's ``bytes_le`` is exactly
++    the in-memory layout of a Windows GUID."""
++    return GUID.from_buffer_copy(_uuid.UUID(text).bytes_le)
+ 
+ 
+-# ---------------------------------------------------------------------------
+-# GUID value comparison — ctypes.Structure has no __eq__
+-# ---------------------------------------------------------------------------
+-def _guid_eq(a, b):
+-    try:
+-        return bytes(a) == bytes(b)
+-    except Exception:
+-        return False
++def _guid_bytes(value: GUID) -> bytes:
++    """Bytes of a GUID, for comparisons (ctypes structures have no __eq__)."""
++    return bytes(value)
+ 
+ 
+-# ---------------------------------------------------------------------------
+-# Vtable helper
+-# ---------------------------------------------------------------------------
+-def _vtbl_fn(obj_addr, slot, restype, *argtypes):
+-    """Return a callable WINFUNCTYPE for vtable slot *slot* of COM object at *obj_addr*."""
+-    vtbl = ctypes.cast(obj_addr, ctypes.POINTER(ctypes.c_void_p))[0]
+-    fn = ctypes.cast(ctypes.c_void_p(ctypes.cast(vtbl, ctypes.POINTER(ctypes.c_void_p))[slot]), ctypes.c_void_p).value
+-    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(fn)
++class PROPERTYKEY(Structure):
++    """A WPD property key: a property set (fmtid) and a property id (pid)."""
+ 
++    _fields_ = [("fmtid", GUID), ("pid", c_uint32)]
++
++
++def _key(fmtid: GUID, pid: int) -> PROPERTYKEY:
++    key = PROPERTYKEY()
++    key.fmtid = fmtid
++    key.pid = pid
++    return key
++
++
++class _PropValue(Union):
++    """The value part of a PROPVARIANT, as far as WPD needs it."""
++
++    _fields_ = [
++        ("pointer", c_void_p),  # VT_LPWSTR (string), VT_CLSID (pointer to a GUID)
++        ("uint32", c_uint32),   # VT_UI4
++        ("uint64", c_uint64),   # VT_UI8, VT_FILETIME (two DWORDs, low part first)
++        ("double", c_double),   # VT_DATE
++        ("raw", c_ubyte * 16),  # sets the size: 16 bytes on 64-bit Windows
++    ]
+ 
+-# ---------------------------------------------------------------------------
+-# IPortableDeviceManager — GetDevices and GetDeviceFriendlyName via vtable
+-# (nullable LPWSTR* params that comtypes cannot marshal)
+-# Vtable after IUnknown (0=QI,1=AddRef,2=Release):
+-# 3=GetDevices, 4=RefreshDeviceList, 5=GetDeviceFriendlyName, ...
+-# ---------------------------------------------------------------------------
+-def _list_device_ids(mgr) -> list:
+-    addr = ctypes.cast(mgr, ctypes.c_void_p).value
+-    fn = _vtbl_fn(addr, 3, ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(c_ulong))
+-    count = c_ulong(0)
+-    fn(addr, None, byref(count))
+-    if count.value == 0:
+-        return []
+-    arr = (c_wchar_p * count.value)()
+-    fn(addr, ctypes.cast(arr, ctypes.c_void_p), byref(count))
+-    return [arr[i] for i in range(count.value)]
+ 
++class PROPVARIANT(Structure):
++    """A PROPVARIANT: type tag, three reserved words, then the value (24 bytes
++    on 64-bit Windows, the only Windows QGIS runs on)."""
+ 
+-def _get_friendly_name(mgr, device_id: str) -> str:
+-    addr = ctypes.cast(mgr, ctypes.c_void_p).value
+-    fn = _vtbl_fn(addr, 5, ctypes.HRESULT, c_wchar_p, ctypes.c_void_p, ctypes.POINTER(c_ulong))
+-    length = c_ulong(0)
+-    fn(addr, device_id, None, byref(length))
+-    if length.value == 0:
+-        return device_id
+-    buf = (ctypes.c_wchar * length.value)()
+-    fn(addr, device_id, ctypes.cast(buf, ctypes.c_void_p), byref(length))
+-    return buf.value or device_id
++    _fields_ = [
++        ("vt", c_uint16),
++        ("reserved1", c_uint16),
++        ("reserved2", c_uint16),
++        ("reserved3", c_uint16),
++        ("value", _PropValue),
++    ]
+ 
+ 
++# PROPVARIANT type tags used by WPD (wtypes.h).
++VT_EMPTY = 0
++VT_DATE = 7
++VT_UI4 = 19
++VT_UI8 = 21
++VT_LPWSTR = 31
++VT_FILETIME = 64
++VT_CLSID = 72
++
+ # ---------------------------------------------------------------------------
+-# IPortableDeviceContent helpers via vtable
+-# Vtable after IUnknown:
+-#   3=EnumObjects, 4=Properties, 5=Transfer, 6=CreateObjectWithPropertiesOnly
++# Class and interface ids (PortableDeviceApi.h, PortableDeviceTypes.h)
+ # ---------------------------------------------------------------------------
+-def _content_enum_objects(content_addr, parent_id: str):
+-    """Call EnumObjects and return raw enum pointer address."""
+-    fn = _vtbl_fn(content_addr, 3, ctypes.HRESULT, c_ulong, c_wchar_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+-    out_ptr = ctypes.c_void_p(0)
+-    hr = fn(content_addr, 0, parent_id, None, byref(out_ptr))
+-    if hr != 0:
+-        raise COMError(hr, "EnumObjects failed", ())
+-    return out_ptr.value
+-
+-
+-def _content_transfer(content_addr):
+-    """Call Transfer() and return raw IPortableDeviceResources pointer address."""
+-    fn = _vtbl_fn(content_addr, 5, ctypes.HRESULT, ctypes.POINTER(ctypes.c_void_p))
+-    out_ptr = ctypes.c_void_p(0)
+-    hr = fn(content_addr, byref(out_ptr))
+-    if hr != 0:
+-        raise COMError(hr, "Transfer() failed", ())
+-    return out_ptr.value
+-
++# Only objects FlyPath creates itself need their interface id (IID): every
++# other interface is handed out by a method that already returns the right
++# pointer.
++
++CLSID_PortableDeviceManager = guid("0AF10CEC-2ECD-4B92-9581-34F6AE0637F3")
++IID_IPortableDeviceManager = guid("A1567595-4C2F-4574-A6FA-ECEF917B9A40")
++CLSID_PortableDevice = guid("728A21C5-3D9E-48D7-9810-864848F0F404")
++IID_IPortableDevice = guid("625E2DF8-6392-4CF0-9AD1-3CFA5F17775C")
++CLSID_PortableDeviceValues = guid("0C15D503-D017-47CE-9016-7B3F978721CC")
++IID_IPortableDeviceValues = guid("6848F6F2-3155-4F86-B6F5-263EEEAB3143")
++CLSID_PortableDevicePropVariantCollection = guid("08A99E2F-6D6D-4B80-AF5A-BAF2BCBE4CB9")
++IID_IPortableDevicePropVariantCollection = guid("89B2E422-4F1B-4316-BCEF-A44AFEA83EB3")
+ 
+ # ---------------------------------------------------------------------------
+-# IEnumPortableDeviceObjectIDs.Next via vtable
+-# Vtable after IUnknown: 3=Next, 4=Skip, 5=Reset, 6=Clone, 7=Cancel
++# Property keys and GUID values (PortableDevice.h)
+ # ---------------------------------------------------------------------------
+-def _enum_next(enum_addr, batch=16) -> list:
+-    """Drain an IEnumPortableDeviceObjectIDs and return all object ID strings."""
+-    fn = _vtbl_fn(enum_addr, 3, ctypes.HRESULT, c_ulong, ctypes.c_void_p, ctypes.POINTER(c_ulong))
+-    ids = []
+-    while True:
+-        buf = (c_wchar_p * batch)()
+-        fetched = c_ulong(0)
+-        hr = fn(enum_addr, batch, ctypes.cast(buf, ctypes.c_void_p), byref(fetched))
+-        n = fetched.value
+-        for i in range(n):
+-            if buf[i]:
+-                ids.append(buf[i])
+-        if hr != 0 or n < batch:  # S_FALSE or last batch
+-            break
+-    return ids
+ 
++_FMTID_OBJECT = guid("EF6B490D-5CD8-437A-AFFC-DA8B60EE4A3C")  # WPD_OBJECT_PROPERTIES_V1
++KEY_PARENT_ID = _key(_FMTID_OBJECT, 3)            # WPD_OBJECT_PARENT_ID, VT_LPWSTR
++KEY_NAME = _key(_FMTID_OBJECT, 4)                 # WPD_OBJECT_NAME, VT_LPWSTR
++KEY_FORMAT = _key(_FMTID_OBJECT, 6)               # WPD_OBJECT_FORMAT, VT_CLSID
++KEY_CONTENT_TYPE = _key(_FMTID_OBJECT, 7)         # WPD_OBJECT_CONTENT_TYPE, VT_CLSID
++KEY_SIZE = _key(_FMTID_OBJECT, 11)                # WPD_OBJECT_SIZE, VT_UI8
++KEY_ORIGINAL_FILE_NAME = _key(_FMTID_OBJECT, 12)  # WPD_OBJECT_ORIGINAL_FILE_NAME, VT_LPWSTR
++KEY_DATE_MODIFIED = _key(_FMTID_OBJECT, 19)       # WPD_OBJECT_DATE_MODIFIED, VT_DATE
++
++# WPD_RESOURCE_DEFAULT: the data of an object (the file contents).
++KEY_RESOURCE_DEFAULT = _key(guid("E81E79BE-34F0-41BF-B53F-F1A06AE87842"), 0)
++
++CONTENT_TYPE_FOLDER = guid("27E2E392-A111-48E0-AB0C-E17705A05F85")      # WPD_CONTENT_TYPE_FOLDER
++CONTENT_TYPE_FUNCTIONAL = guid("99ED0160-17FF-4C44-9D98-1D7A6F941921")  # ..._FUNCTIONAL_OBJECT (a storage)
++CONTENT_TYPE_GENERIC_FILE = guid("0085E0A6-8D34-45D7-BC5C-447E59C73D48")  # ..._GENERIC_FILE
++FORMAT_UNSPECIFIED = guid("30000000-AE6C-4804-98BA-C57B46965FE7")       # WPD_OBJECT_FORMAT_UNSPECIFIED
+ 
+ # ---------------------------------------------------------------------------
+-# IPortableDeviceResources.GetStream via vtable
+-# Vtable after IUnknown:
+-#   3=GetSupportedResources, 4=GetResourceAttributes, 5=GetStream, ...
+-# Signature: GetStream(LPCWSTR objID, REFPROPERTYKEY key, DWORD mode,
+-#                      DWORD* optChunk, IStream** ppStream)
++# Vtable slots
+ # ---------------------------------------------------------------------------
+-def _resources_get_stream(res_addr, oid: str):
+-    """Open a read stream for *oid*. Returns (stream_addr, chunk_size)."""
+-    pk = _pk(_FMTID_RESOURCE, WPD_RESOURCE_DEFAULT_PID)
+-    optimal_chunk = c_ulong(0)
+-    stream_ptr = ctypes.c_void_p(0)
+-    fn = _vtbl_fn(
+-        res_addr,
+-        5,
+-        ctypes.HRESULT,
+-        c_wchar_p,  # pszObjectID
+-        ctypes.c_void_p,  # pKey (REFPROPERTYKEY)
+-        c_ulong,  # dwMode
+-        ctypes.POINTER(c_ulong),  # pdwOptimalBufferSize [in,out]
+-        ctypes.POINTER(ctypes.c_void_p),  # ppStream [out]
+-    )
+-    hr = fn(
+-        res_addr,
+-        oid,
+-        ctypes.cast(ctypes.addressof(pk), ctypes.c_void_p),
+-        STGM_READ,
+-        byref(optimal_chunk),
+-        byref(stream_ptr),
+-    )
+-    if hr != 0:
+-        raise COMError(hr, f"GetStream hr=0x{hr & 0xFFFFFFFF:08X}", ())
+-    chunk = optimal_chunk.value if optimal_chunk.value > 0 else _CHUNK
+-    return stream_ptr.value, chunk
+-
++# Slot = position in the vtable: 0-2 are IUnknown, then the interface's own
++# methods in header order. The header declaration of each one used is given.
++
++_SLOT_RELEASE = 2  # IUnknown::Release()
++
++# IPortableDeviceManager (PortableDeviceApi.h)
++#   3 GetDevices(LPWSTR *pPnPDeviceIDs, DWORD *pcPnPDeviceIDs)
++#   4 RefreshDeviceList()
++#   5 GetDeviceFriendlyName(LPCWSTR pszPnPDeviceID, WCHAR *pDeviceFriendlyName, DWORD *pcchDeviceFriendlyName)
++_SLOT_MANAGER_GET_DEVICES = 3
++_SLOT_MANAGER_GET_FRIENDLY_NAME = 5
++
++# IPortableDevice (PortableDeviceApi.h)
++#   3 Open(LPCWSTR pszPnPDeviceID, IPortableDeviceValues *pClientInfo)
++#   4 SendCommand(...)
++#   5 Content(IPortableDeviceContent **ppContent)
++#   6 Capabilities(...)  7 Cancel()
++#   8 Close()
++_SLOT_DEVICE_OPEN = 3
++_SLOT_DEVICE_CONTENT = 5
++_SLOT_DEVICE_CLOSE = 8
++
++# IPortableDeviceContent (PortableDeviceApi.h)
++#   3 EnumObjects(DWORD dwFlags, LPCWSTR pszParentObjectID, IPortableDeviceValues *pFilter,
++#                 IEnumPortableDeviceObjectIDs **ppEnum)
++#   4 Properties(IPortableDeviceProperties **ppProperties)
++#   5 Transfer(IPortableDeviceResources **ppResources)
++#   6 CreateObjectWithPropertiesOnly(...)
++#   7 CreateObjectWithPropertiesAndData(IPortableDeviceValues *pValues, IStream **ppData,
++#                                       DWORD *pdwOptimalWriteBufferSize, LPWSTR *ppszCookie)
++#   8 Delete(DWORD dwOptions, IPortableDevicePropVariantCollection *pObjectIDs,
++#            IPortableDevicePropVariantCollection **ppResults)
++_SLOT_CONTENT_ENUM_OBJECTS = 3
++_SLOT_CONTENT_PROPERTIES = 4
++_SLOT_CONTENT_TRANSFER = 5
++_SLOT_CONTENT_CREATE_WITH_DATA = 7
++_SLOT_CONTENT_DELETE = 8
++
++# IEnumPortableDeviceObjectIDs (PortableDeviceApi.h)
++#   3 Next(ULONG cObjects, LPWSTR *pObjIDs, ULONG *pcFetched)
++_SLOT_ENUM_NEXT = 3
++
++# IPortableDeviceProperties (PortableDeviceApi.h)
++#   3 GetSupportedProperties(...)  4 GetPropertyAttributes(...)
++#   5 GetValues(LPCWSTR pszObjectID, IPortableDeviceKeyCollection *pKeys, IPortableDeviceValues **ppValues)
++#   6 SetValues(LPCWSTR pszObjectID, IPortableDeviceValues *pValues, IPortableDeviceValues **ppResults)
++_SLOT_PROPERTIES_GET_VALUES = 5
++_SLOT_PROPERTIES_SET_VALUES = 6
++
++# IPortableDeviceResources (PortableDeviceApi.h)
++#   3 GetSupportedResources(...)  4 GetResourceAttributes(...)
++#   5 GetStream(LPCWSTR pszObjectID, REFPROPERTYKEY Key, DWORD dwMode,
++#               DWORD *pdwOptimalBufferSize, IStream **ppStream)
++_SLOT_RESOURCES_GET_STREAM = 5
++
++# IPortableDeviceValues (PortableDeviceTypes.h)
++#   3 GetCount(DWORD *pcelt)  4 GetAt(...)
++#   5 SetValue(REFPROPERTYKEY key, const PROPVARIANT *pValue)
++#   6 GetValue(REFPROPERTYKEY key, PROPVARIANT *pValue)
++# Only these two generic methods are used: one pair of slots, already proven by
++# the earlier comtypes version of this module, covers strings, GUIDs and numbers.
++_SLOT_VALUES_SET_VALUE = 5
++_SLOT_VALUES_GET_VALUE = 6
++
++# IPortableDevicePropVariantCollection (PortableDeviceTypes.h)
++#   3 GetCount(DWORD *pcElems)  4 GetAt(...)
++#   5 Add(const PROPVARIANT *pValue)
++_SLOT_COLLECTION_ADD = 5
++
++# ISequentialStream / IStream (objidl.h)
++#   3 Read(void *pv, ULONG cb, ULONG *pcbRead)
++#   4 Write(const void *pv, ULONG cb, ULONG *pcbWritten)
++#   5 Seek  6 SetSize  7 CopyTo
++#   8 Commit(DWORD grfCommitFlags)
++_SLOT_STREAM_READ = 3
++_SLOT_STREAM_WRITE = 4
++_SLOT_STREAM_COMMIT = 8
+ 
+ # ---------------------------------------------------------------------------
+-# ISequentialStream.Read via vtable (slot 3 after IUnknown)
++# ole32 functions
+ # ---------------------------------------------------------------------------
+-def _com_release(addr):
+-    """Call IUnknown::Release() (vtable slot 2) on a raw COM pointer address."""
+-    if addr:
+-        _vtbl_fn(addr, 2, ctypes.c_ulong)(addr)
++# Kept behind these small functions so the module imports on any system (the
++# DLL is only loaded on first use) and so the tests can replace them.
+ 
+ 
+-def _stream_read_to_file(stream_addr, chunk_size, dst_file: Path):
+-    """Read stream into dst_file, then Release() the stream."""
+-    fn = _vtbl_fn(stream_addr, 3, ctypes.HRESULT, ctypes.c_void_p, c_ulong, ctypes.POINTER(c_ulong))
+-    buf = (ctypes.c_char * chunk_size)()
+-    dst_file.parent.mkdir(parents=True, exist_ok=True)
+-    try:
+-        with open(dst_file, "wb") as fh:
+-            while True:
+-                n_read = c_ulong(0)
+-                hr = fn(stream_addr, ctypes.cast(buf, ctypes.c_void_p), chunk_size, byref(n_read))
+-                n = n_read.value
+-                if n > 0:
+-                    fh.write(buf[:n])
+-                if hr != 0 or n == 0:
+-                    break
+-    finally:
+-        _com_release(stream_addr)
++@functools.lru_cache(maxsize=None)
++def _ole32():
++    """Load ole32.dll and declare the signatures of the functions used."""
++    dll = ctypes.WinDLL("ole32")
++    dll.CoInitializeEx.argtypes = [c_void_p, c_uint32]
++    dll.CoInitializeEx.restype = HRESULT
++    dll.CoUninitialize.argtypes = []
++    dll.CoUninitialize.restype = None
++    dll.CoCreateInstance.argtypes = [POINTER(GUID), c_void_p, c_uint32, POINTER(GUID), POINTER(c_void_p)]
++    dll.CoCreateInstance.restype = HRESULT
++    dll.CoTaskMemFree.argtypes = [c_void_p]
++    dll.CoTaskMemFree.restype = None
++    dll.PropVariantClear.argtypes = [POINTER(PROPVARIANT)]
++    dll.PropVariantClear.restype = HRESULT
++    return dll
++
++
++def _co_initialize() -> None:
++    """Make sure COM is initialised for the calling thread.
++
++    S_OK: this call initialised it; S_FALSE: it already was, in the same
++    (single-threaded apartment) mode, as in the QGIS main thread, where Qt
++    initialises COM; RPC_E_CHANGED_MODE: it already was, in multi-threaded
++    mode, which WPD also accepts. In all three cases COM is usable. The
++    initialisation is deliberately not undone: the thread may use COM again,
++    and undoing an initialisation made by Qt would break Qt."""
++    hr = _ole32().CoInitializeEx(None, COINIT_APARTMENTTHREADED)
++    if hr not in (S_OK, S_FALSE, RPC_E_CHANGED_MODE):
++        raise WPDError(hr, "CoInitializeEx")
++
++
++def _co_uninitialize() -> None:
++    _ole32().CoUninitialize()
++
++
++def _co_create_instance(clsid: GUID, iid: GUID) -> int:
++    """Create an in-process COM object and return its interface pointer."""
++    out = c_void_p()
++    hr = _ole32().CoCreateInstance(byref(clsid), None, CLSCTX_INPROC_SERVER, byref(iid), byref(out))
++    if hr != S_OK or not out.value:
++        raise WPDError(hr, f"CoCreateInstance({_uuid.UUID(bytes_le=bytes(clsid))})")
++    return out.value
++
++
++def _co_task_mem_free(address) -> None:
++    if address:
++        _ole32().CoTaskMemFree(address)
++
++
++def _prop_variant_clear(value: PROPVARIANT) -> None:
++    _ole32().PropVariantClear(byref(value))
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# IPortableDeviceProperties helpers
+-# Comtypes-generated GetValues / GetStringValue / GetGuidValue work correctly
+-# as long as we pass the right pointer type for PROPERTYKEY.
++# Calling COM methods
+ # ---------------------------------------------------------------------------
+-def _obj_name(properties, oid: str) -> str:
+-    try:
+-        pk = _pk(_FMTID_OBJECT, WPD_OBJECT_NAME_PID)
+-        return properties.GetValues(oid, None).GetStringValue(ctypes.pointer(pk)) or oid
+-    except COMError:
+-        return oid
+ 
++# WINFUNCTYPE (stdcall) only exists on Windows; on 64-bit Windows it is the
++# same calling convention as CFUNCTYPE, which the Linux tests use.
++_FUNCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+ 
+-def _obj_is_folder(properties, oid: str) -> bool:
+-    try:
+-        pk = _pk(_FMTID_OBJECT, WPD_OBJECT_CONTENT_TYPE_PID)
+-        g = properties.GetValues(oid, None).GetGuidValue(ctypes.pointer(pk))
+-        return _guid_eq(g, WPD_CONTENT_TYPE_FOLDER) or _guid_eq(g, WPD_CONTENT_TYPE_FUNCTIONAL)
+-    except COMError:
+-        return False
++
++@functools.lru_cache(maxsize=None)
++def _prototype(restype, argtypes: tuple):
++    """ctypes function type for a COM method: the object pointer comes first."""
++    return _FUNCTYPE(restype, c_void_p, *argtypes)
++
++
++class _ComPtr:
++    """One reference to a COM interface pointer, released exactly once.
++
++    Usage::
++
++        with _ComPtr(address, "IPortableDeviceContent") as content:
++            content.call(_SLOT_..., "EnumObjects", (argtypes...), args...)
++    """
++
++    def __init__(self, address, interface: str):
++        if not address:
++            raise WPDError(-0x7FFFBFFD, f"{interface}: no object")  # E_POINTER
++        self.address = address
++        self.interface = interface
++
++    def function(self, slot: int, argtypes: tuple, restype=HRESULT):
++        """The callable for vtable slot ``slot``: address read from the vtable."""
++        vtable = ctypes.cast(self.address, POINTER(POINTER(c_void_p)))[0]
++        return _prototype(restype, tuple(argtypes))(vtable[slot])
++
++    def call(self, slot: int, name: str, argtypes: tuple, *args, accept=(S_OK,)) -> int:
++        """Call a method and return its HRESULT; raise WPDError unless it is in
++        ``accept`` (by default only S_OK: S_FALSE often means a partial failure)."""
++        if not self.address:
++            raise WPDError(-0x7FFFBFFD, f"{self.interface}::{name} on a released object")
++        hr = self.function(slot, argtypes)(self.address, *args)
++        if hr not in accept:
++            raise WPDError(hr, f"{self.interface}::{name}")
++        return hr
++
++    def release(self) -> None:
++        """IUnknown::Release, once; later calls do nothing."""
++        if self.address:
++            # Read Release's address from the vtable while the pointer is
++            # still known, then forget the pointer before calling: even if
++            # Release raised, a second release() would not call it again.
++            release = self.function(_SLOT_RELEASE, (), restype=c_uint32)
++            address, self.address = self.address, None
++            release(address)
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *_exc):
++        self.release()
++
++
++def _create(clsid: GUID, iid: GUID, interface: str) -> _ComPtr:
++    return _ComPtr(_co_create_instance(clsid, iid), interface)
++
++
++def _out_object(name: str):
++    """An out-parameter for an interface pointer, and how to wrap it after."""
++    out = c_void_p()
++    return out, (lambda: _ComPtr(out.value, name))
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Modification date: IPortableDeviceValues.GetValue via vtable
+-# Vtable after IUnknown: 3=GetCount, 4=GetAt, 5=SetValue, 6=GetValue, ...
+-# WPD_OBJECT_DATE_MODIFIED is a VT_DATE PROPVARIANT (VT_FILETIME also handled).
++# PROPVARIANT values in IPortableDeviceValues
+ # ---------------------------------------------------------------------------
+-VT_DATE = 7
+-VT_FILETIME = 64
+-_OLE_DATE_UNIX_EPOCH = 25569.0  # days between 1899-12-30 and 1970-01-01
+-_FILETIME_UNIX_EPOCH = 11644473600  # seconds between 1601-01-01 and 1970-01-01
+ 
+ 
+-class _PROPVARIANT(ctypes.Structure):
+-    """Minimal PROPVARIANT: type tag, 3 reserved words, 16-byte value union."""
+-
+-    _fields_ = [
+-        ("vt", ctypes.c_ushort),
+-        ("reserved1", ctypes.c_ushort),
+-        ("reserved2", ctypes.c_ushort),
+-        ("reserved3", ctypes.c_ushort),
+-        ("data", ctypes.c_ubyte * 16),
+-    ]
++def _get_value(values: _ComPtr, key: PROPERTYKEY):
++    """Return the PROPVARIANT of ``key``, or None when the object has no such
++    property. The caller must clear the returned value (_prop_variant_clear)."""
++    value = PROPVARIANT()
++    hr = values.function(_SLOT_VALUES_GET_VALUE, (POINTER(PROPERTYKEY), POINTER(PROPVARIANT)))(
++        values.address, byref(key), byref(value)
++    )
++    if hr != S_OK:
++        return None
++    return value
+ 
+ 
+-VT_UI4 = 19
+-VT_UI8 = 21
++def _read_string(values: _ComPtr, key: PROPERTYKEY):
++    value = _get_value(values, key)
++    if value is None:
++        return None
++    try:
++        if value.vt == VT_LPWSTR and value.value.pointer:
++            return ctypes.wstring_at(value.value.pointer)
++        return None
++    finally:
++        _prop_variant_clear(value)
+ 
+ 
+-def _obj_value(properties, oid: str, pid: int):
+-    """Return (vt, first 8 bytes of the value) of property *pid* of object *oid*, or None."""
+-    values = None
++def _read_guid(values: _ComPtr, key: PROPERTYKEY):
++    """GUID property as bytes (see _guid_bytes), or None."""
++    value = _get_value(values, key)
++    if value is None:
++        return None
+     try:
+-        values = properties.GetValues(oid, None)
+-        addr = ctypes.cast(values, ctypes.c_void_p).value
+-        fn = _vtbl_fn(addr, 6, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_PROPVARIANT))
+-        pk = _pk(_FMTID_OBJECT, pid)
+-        pv = _PROPVARIANT()
+-        hr = fn(addr, ctypes.cast(ctypes.addressof(pk), ctypes.c_void_p), byref(pv))
+-        if hr != 0:
+-            return None
+-        try:
+-            return pv.vt, bytes(pv.data[:8])
+-        finally:
+-            ctypes.windll.ole32.PropVariantClear(byref(pv))
+-    except (COMError, OSError, ValueError):
++        if value.vt == VT_CLSID and value.value.pointer:
++            return ctypes.string_at(value.value.pointer, ctypes.sizeof(GUID))
+         return None
+     finally:
+-        del values  # release IPortableDeviceValues
++        _prop_variant_clear(value)
+ 
+ 
+-def _obj_modified(properties, oid: str):
+-    """Return the modification time of object *oid* as a POSIX timestamp, or None."""
+-    value = _obj_value(properties, oid, WPD_OBJECT_DATE_MODIFIED_PID)
++def _read_size(values: _ComPtr):
++    """WPD_OBJECT_SIZE in bytes (VT_UI8, or VT_UI4 on some drivers), or None."""
++    value = _get_value(values, KEY_SIZE)
+     if value is None:
+         return None
+-    vt, raw = value
+-    if vt == VT_DATE:
+-        ole_date = ctypes.c_double.from_buffer_copy(raw).value
+-        return (ole_date - _OLE_DATE_UNIX_EPOCH) * 86400.0
+-    if vt == VT_FILETIME:
+-        return int.from_bytes(raw, "little") / 1e7 - _FILETIME_UNIX_EPOCH
+-    return None
+-
+-
+-def _obj_size(properties, oid: str):
+-    """Return the size of object *oid* in bytes (WPD_OBJECT_SIZE, VT_UI8), or None."""
+-    value = _obj_value(properties, oid, WPD_OBJECT_SIZE_PID)
++    try:
++        if value.vt == VT_UI8:
++            return int(value.value.uint64)
++        if value.vt == VT_UI4:
++            return int(value.value.uint32)
++        return None
++    finally:
++        _prop_variant_clear(value)
++
++
++_OLE_DATE_UNIX_EPOCH = 25569.0         # days between 1899-12-30 and 1970-01-01
++_FILETIME_UNIX_EPOCH = 11644473600     # seconds between 1601-01-01 and 1970-01-01
++
++
++def _read_modified(values: _ComPtr):
++    """WPD_OBJECT_DATE_MODIFIED as a POSIX timestamp, or None.
++
++    WPD gives a VT_DATE (days since 1899-12-30, as a double); VT_FILETIME
++    (100 ns ticks since 1601-01-01) is accepted too."""
++    value = _get_value(values, KEY_DATE_MODIFIED)
+     if value is None:
+         return None
+-    vt, raw = value
+-    if vt == VT_UI8:
+-        return int.from_bytes(raw, "little")
+-    if vt == VT_UI4:
+-        return int.from_bytes(raw[:4], "little")
+-    return None
++    try:
++        if value.vt == VT_DATE:
++            return (value.value.double - _OLE_DATE_UNIX_EPOCH) * 86400.0
++        if value.vt == VT_FILETIME:
++            return value.value.uint64 / 1e7 - _FILETIME_UNIX_EPOCH
++        return None
++    finally:
++        _prop_variant_clear(value)
++
++
++def _set_value(values: _ComPtr, key: PROPERTYKEY, value: PROPVARIANT) -> None:
++    """IPortableDeviceValues::SetValue: the value is copied by the object, so
++    the PROPVARIANT and what it points to only need to live during the call."""
++    values.call(
++        _SLOT_VALUES_SET_VALUE, "SetValue", (POINTER(PROPERTYKEY), POINTER(PROPVARIANT)), byref(key), byref(value)
++    )
++
++
++def _string_variant(text: str):
++    """A VT_LPWSTR PROPVARIANT pointing to a Python buffer. Returns the
++    buffer too: it must stay referenced while the PROPVARIANT is used."""
++    buffer = ctypes.create_unicode_buffer(text)
++    value = PROPVARIANT()
++    value.vt = VT_LPWSTR
++    value.value.pointer = ctypes.cast(buffer, c_void_p).value
++    return value, buffer
++
++
++def _set_string(values: _ComPtr, key: PROPERTYKEY, text: str) -> None:
++    value, buffer = _string_variant(text)
++    _set_value(values, key, value)
++    del buffer  # kept alive until here on purpose
++
++
++def _set_uint64(values: _ComPtr, key: PROPERTYKEY, number: int) -> None:
++    value = PROPVARIANT()
++    value.vt = VT_UI8
++    value.value.uint64 = number
++    _set_value(values, key, value)
++
++
++def _set_guid(values: _ComPtr, key: PROPERTYKEY, item: GUID) -> None:
++    held = GUID.from_buffer_copy(bytes(item))   # the PROPVARIANT points to it
++    value = PROPVARIANT()
++    value.vt = VT_CLSID
++    value.value.pointer = ctypes.addressof(held)
++    _set_value(values, key, value)
++    del held
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# _WPDDevice  — wraps one open device connection
++# Device manager
+ # ---------------------------------------------------------------------------
+-class _WPDDevice:
+-    def __init__(self, device_id: str, friendly_name: str):
+-        self.device_id = device_id
+-        self.friendly_name = friendly_name
+-        # Open device
+-        self._device = comtypes.client.CreateObject(CLSID_PortableDevice, interface=IPortableDevice)
+-        client_info = comtypes.client.CreateObject(CLSID_PortableDeviceValues, interface=IPortableDeviceValues)
+-        self._device.Open(device_id, client_info)
+-        self._content = self._device.Content()
+-        # Raw content pointer for vtable calls
+-        self._content_addr = ctypes.cast(self._content, ctypes.c_void_p).value
+-        # NOTE: _properties is NOT stored persistently.
+-        # Keeping IPortableDeviceProperties open while calling GetStream causes
+-        # ERROR_BUSY (0x800700AA). We acquire it only during enumeration and
+-        # release it (by letting the local variable go out of scope) before
+-        # any download.
+-
+-    def close(self):
+-        try:
+-            if self._device:
+-                self._device.Close()
+-        except Exception:
+-            pass
+-        self._device = self._content = None
+ 
+-    # ------------------------------------------------------------------
+-    # Object tree
+-    # ------------------------------------------------------------------
+ 
+-    def _children(self, parent_id: str) -> list:
+-        """Return list of (oid, name, is_folder) for direct children.
++def _device_ids(manager: _ComPtr) -> list:
++    """Plug and Play ids of the WPD devices (two calls: count, then ids).
+ 
+-        IPortableDeviceProperties is acquired locally and released
+-        (goes out of scope) before this method returns, so it does not
+-        hold the device busy during subsequent GetStream calls.
+-        """
+-        enum_addr = _content_enum_objects(self._content_addr, parent_id)
+-        oids = _enum_next(enum_addr)
+-        properties = self._content.Properties()  # local — released on return
+-        result = []
+-        for oid in oids:
+-            name = _obj_name(properties, oid)
+-            is_folder = _obj_is_folder(properties, oid)
+-            result.append((oid, name, is_folder))
+-        del properties  # explicitly release before any download
+-        return result
+-
+-    def _resolve(self, path: str):
+-        """Resolve slash-separated path to (oid, is_folder). Returns None if not found."""
+-        if not path:
+-            return WPD_DEVICE_OBJECT_ID, True
+-        parts = [p for p in path.replace("\\", "/").split("/") if p]
+-        current_id = WPD_DEVICE_OBJECT_ID
+-        for part in parts:
+-            found = None
+-            for oid, name, is_folder in self._children(current_id):
+-                if name.lower() == part.lower():
+-                    found = (oid, is_folder)
+-                    break
+-            if found is None:
+-                return None
+-            current_id, last_is_folder = found
+-        return current_id, last_is_folder
++    Each id string is allocated by the API and freed here."""
++    argtypes = (c_void_p, POINTER(c_uint32))
++    count = c_uint32(0)
++    manager.call(_SLOT_MANAGER_GET_DEVICES, "GetDevices", argtypes, None, byref(count))
++    if count.value == 0:
++        return []
++    ids = (c_void_p * count.value)()
++    manager.call(_SLOT_MANAGER_GET_DEVICES, "GetDevices", argtypes, ctypes.cast(ids, c_void_p), byref(count))
++    result = []
++    for index in range(count.value):
++        if ids[index]:
++            result.append(ctypes.wstring_at(ids[index]))
++            _co_task_mem_free(ids[index])
++    return result
++
++
++def _friendly_name(manager: _ComPtr, pnp_id: str) -> str:
++    """The name Windows shows for a device ("DJI RC 2"), or its id.
++
++    Two calls: the first asks for the length (characters, ending zero
++    included), the second fills a buffer of that length. Some drivers have
++    no friendly name: the call then fails, and the id is used."""
++    argtypes = (c_wchar_p, c_void_p, POINTER(c_uint32))
++    length = c_uint32(0)
++    try:
++        manager.call(_SLOT_MANAGER_GET_FRIENDLY_NAME, "GetDeviceFriendlyName", argtypes, pnp_id, None, byref(length))
++        if length.value == 0:
++            return pnp_id
++        buffer = ctypes.create_unicode_buffer(length.value)
++        manager.call(
++            _SLOT_MANAGER_GET_FRIENDLY_NAME,
++            "GetDeviceFriendlyName",
++            argtypes,
++            pnp_id,
++            ctypes.cast(buffer, c_void_p),
++            byref(length),
++        )
++        return buffer.value or pnp_id
++    except WPDError:
++        return pnp_id
+ 
+-    def list_folder(self, path: str) -> list:
+-        res = self._resolve(path)
+-        if res is None or not res[1]:
+-            return []
+-        return [name for _, name, _ in self._children(res[0])]
+ 
+-    def get_modification_time(self, path: str):
+-        """Return the modification time of *path* as a POSIX timestamp, or None."""
+-        res = self._resolve(path)
+-        if res is None:
+-            return None
+-        properties = self._content.Properties()  # local — released on return
+-        try:
+-            return _obj_modified(properties, res[0])
+-        finally:
+-            del properties
++# ---------------------------------------------------------------------------
++# One open device
++# ---------------------------------------------------------------------------
+ 
+-    def walk_files(self, path: str) -> list:
+-        """Return (relative path, size, modification time) of every file under *path*.
++# One entry of a folder: object id, name, folder or not, size, modification time.
++Entry = namedtuple("Entry", "oid name is_folder size mtime")
+ 
+-        Hidden files and folders (".something") are skipped. Nothing is downloaded.
+-        """
+-        res = self._resolve(path)
+-        if res is None or not res[1]:
+-            return []
+-        files = []
+-        folders = [(res[0], "")]
+-        while folders:
+-            oid, relative = folders.pop()
+-            children = [c for c in self._children(oid) if not c[1].startswith(".")]
+-            properties = self._content.Properties()  # local — released below
+-            try:
+-                for child_oid, name, is_folder in children:
+-                    child = f"{relative}/{name}" if relative else name
+-                    if is_folder:
+-                        folders.append((child_oid, child))
+-                    else:
+-                        files.append((child, _obj_size(properties, child_oid), _obj_modified(properties, child_oid)))
+-            finally:
+-                del properties
+-        return sorted(files)
++# Root of the device: the "DEVICE" object, whose children are the storages.
++_ROOT = Entry(WPD_DEVICE_OBJECT_ID, "", True, None, None)
+ 
+-    # ------------------------------------------------------------------
+-    # Download
+-    # ------------------------------------------------------------------
++# Name of the temporary copy while a file is replaced (see replace_file).
++TEMP_SUFFIX = ".flypath-tmp"
+ 
+-    def _download(self, oid: str, dst: Path):
+-        """Download one file from the device.
+ 
+-        Each download uses a fresh IPortableDeviceResources (Transfer()) and
+-        releases both the stream and the resources after use, so the device
+-        is not held busy for subsequent downloads.
+-        """
+-        res_addr = _content_transfer(self._content_addr)
++class _WPDDevice:
++    """One open connection to one device, with the folder cache used while it
++    stays open. Paths are '/'-separated names below the device root, the
++    first name being the storage ("Internal shared storage/Android/...")."""
++
++    def __init__(self, pnp_id: str, label: str):
++        self.pnp_id = pnp_id
++        self.label = label
++        # Children of each folder already listed, by folder object id. WPD
++        # lists a folder one object (and one property request) at a time, so
++        # resolving a path twice would cost twice; writing invalidates the
++        # folder written to.
++        self._cache = {}
++        self._content = None
++        self._device = _create(CLSID_PortableDevice, IID_IPortableDevice, "IPortableDevice")
+         try:
+-            stream_addr, chunk = _resources_get_stream(res_addr, oid)
+-            _stream_read_to_file(stream_addr, chunk, dst)
+-            # stream is released inside _stream_read_to_file
+-        finally:
+-            _com_release(res_addr)
+-
+-    def _copy_tree(self, oid: str, is_folder: bool, dst: Path):
+-        """Recursively copy object *oid* to local *dst*."""
+-        if is_folder:
+-            dst.mkdir(parents=True, exist_ok=True)
+-            for child_oid, child_name, child_is_folder in self._children(oid):
+-                self._copy_tree(child_oid, child_is_folder, dst / child_name)
+-        else:
+-            self._download(oid, dst)
+-
+-    def copy_subtree(self, src_path: str, dst_exact: Path):
+-        res = self._resolve(src_path)
+-        if res is None:
+-            raise FileNotFoundError(f"Not found on {self.friendly_name!r}: {src_path!r}")
+-        oid, is_folder = res
+-        if is_folder:
+-            dst_exact.mkdir(parents=True, exist_ok=True)
+-            for child_oid, child_name, child_is_folder in self._children(oid):
+-                self._copy_tree(child_oid, child_is_folder, dst_exact / child_name)
++            # Open() wants client information; an empty set is accepted, and
++            # the device is then opened for reading and writing.
++            with _create(CLSID_PortableDeviceValues, IID_IPortableDeviceValues, "IPortableDeviceValues") as info:
++                self._device.call(_SLOT_DEVICE_OPEN, "Open", (c_wchar_p, c_void_p), pnp_id, info.address)
++            out, wrap = _out_object("IPortableDeviceContent")
++            self._device.call(_SLOT_DEVICE_CONTENT, "Content", (POINTER(c_void_p),), byref(out))
++            self._content = wrap()
++        except Exception:
++            self._device.release()
++            raise
++
++    def close(self) -> None:
++        """Release the content interface, close and release the device."""
++        if self._content is not None:
++            self._content.release()
++            self._content = None
++        if self._device is not None and self._device.address:
++            try:
++                self._device.call(_SLOT_DEVICE_CLOSE, "Close", ())
++            except WPDError:
++                pass  # closing a device that vanished: nothing left to do
++            self._device.release()
++        self._cache.clear()
++
++    # -- listing ------------------------------------------------------------
++
++    def _object_ids(self, parent_id: str) -> list:
++        """Ids of the direct children of an object (EnumObjects + Next).
++
++        Next returns at most ``batch`` ids per call, S_FALSE when it returned
++        fewer (the end). Each id is allocated by the API and freed here; the
++        enumerator is released afterwards."""
++        out, wrap = _out_object("IEnumPortableDeviceObjectIDs")
++        self._content.call(
++            _SLOT_CONTENT_ENUM_OBJECTS,
++            "EnumObjects",
++            (c_uint32, c_wchar_p, c_void_p, POINTER(c_void_p)),
++            0,
++            parent_id,
++            None,
++            byref(out),
++        )
++        ids = []
++        batch = 32
++        with wrap() as enum:
++            while True:
++                buffer = (c_void_p * batch)()
++                fetched = c_uint32(0)
++                hr = enum.call(
++                    _SLOT_ENUM_NEXT,
++                    "Next",
++                    (c_uint32, c_void_p, POINTER(c_uint32)),
++                    batch,
++                    ctypes.cast(buffer, c_void_p),
++                    byref(fetched),
++                    accept=(S_OK, S_FALSE),
++                )
++                for index in range(min(fetched.value, batch)):
++                    if buffer[index]:
++                        ids.append(ctypes.wstring_at(buffer[index]))
++                        _co_task_mem_free(buffer[index])
++                if hr == S_FALSE or fetched.value < batch:
++                    break
++        return ids
++
++    def _properties(self) -> _ComPtr:
++        out, wrap = _out_object("IPortableDeviceProperties")
++        self._content.call(_SLOT_CONTENT_PROPERTIES, "Properties", (POINTER(c_void_p),), byref(out))
++        return wrap()
++
++    def children(self, parent_id: str) -> list:
++        """Entries of a folder (cached while the device is open).
++
++        The properties interface is held only while reading the names: the
++        earlier version of this module found that keeping it open while
++        reading a file makes the device answer ERROR_BUSY.
++
++        The name is WPD_OBJECT_ORIGINAL_FILE_NAME (the file name on the
++        device, what a rename changes) when there is one, else WPD_OBJECT_NAME
++        (storages have no file name: "Internal shared storage")."""
++        if parent_id in self._cache:
++            return self._cache[parent_id]
++        ids = self._object_ids(parent_id)
++        entries = []
++        with self._properties() as properties:
++            for oid in ids:
++                out, wrap = _out_object("IPortableDeviceValues")
++                try:
++                    properties.call(
++                        _SLOT_PROPERTIES_GET_VALUES,
++                        "GetValues",
++                        (c_wchar_p, c_void_p, POINTER(c_void_p)),
++                        oid,
++                        None,  # no key list: all properties
++                        byref(out),
++                    )
++                except WPDError:
++                    continue  # an object that vanished meanwhile
++                with wrap() as values:
++                    name = _read_string(values, KEY_ORIGINAL_FILE_NAME) or _read_string(values, KEY_NAME) or oid
++                    kind = _read_guid(values, KEY_CONTENT_TYPE)
++                    is_folder = kind in (_guid_bytes(CONTENT_TYPE_FOLDER), _guid_bytes(CONTENT_TYPE_FUNCTIONAL))
++                    entries.append(
++                        Entry(oid, name, is_folder, None if is_folder else _read_size(values), _read_modified(values))
++                    )
++        self._cache[parent_id] = entries
++        return entries
++
++    def find(self, parent: Entry, name: str):
++        """The entry called ``name`` in folder ``parent``, or None.
++
++        An exact match wins; otherwise case is ignored, as Windows does, so a
++        path typed as "download" still finds "Download"."""
++        entries = self.children(parent.oid)
++        for entry in entries:
++            if entry.name == name:
++                return entry
++        lowered = name.lower()
++        for entry in entries:
++            if entry.name.lower() == lowered:
++                return entry
++        return None
++
++    def resolve(self, path: str):
++        """The entry at a '/'-separated path ('' is the device root), or None."""
++        current = _ROOT
++        for part in [p for p in path.replace("\\", "/").split("/") if p]:
++            if not current.is_folder:
++                return None
++            current = self.find(current, part)
++            if current is None:
++                return None
++        return current
++
++    def resolve_folder(self, path: str) -> Entry:
++        entry = self.resolve(path)
++        if entry is None or not entry.is_folder:
++            raise FileNotFoundError(f"Folder not found on {self.label!r}: {path!r}")
++        return entry
++
++    # -- reading ------------------------------------------------------------
++
++    def download(self, entry: Entry, destination: Path) -> None:
++        """Copy one file of the device to ``destination`` (a file path).
++
++        Transfer() gives the resources interface, GetStream() a read stream on
++        the file's default resource; both are released afterwards so the
++        device is not kept busy."""
++        out, wrap = _out_object("IPortableDeviceResources")
++        self._content.call(_SLOT_CONTENT_TRANSFER, "Transfer", (POINTER(c_void_p),), byref(out))
++        with wrap() as resources:
++            stream_out, wrap_stream = _out_object("IStream")
++            optimal = c_uint32(0)
++            resources.call(
++                _SLOT_RESOURCES_GET_STREAM,
++                "GetStream",
++                (c_wchar_p, POINTER(PROPERTYKEY), c_uint32, POINTER(c_uint32), POINTER(c_void_p)),
++                entry.oid,
++                byref(KEY_RESOURCE_DEFAULT),
++                STGM_READ,
++                byref(optimal),
++                byref(stream_out),
++            )
++            chunk = optimal.value or _CHUNK
++            with wrap_stream() as stream:
++                buffer = ctypes.create_string_buffer(chunk)
++                destination.parent.mkdir(parents=True, exist_ok=True)
++                with open(destination, "wb") as handle:
++                    while True:
++                        read = c_uint32(0)
++                        # S_FALSE: fewer bytes than asked, the end of the file.
++                        hr = stream.call(
++                            _SLOT_STREAM_READ,
++                            "Read",
++                            (c_void_p, c_uint32, POINTER(c_uint32)),
++                            ctypes.cast(buffer, c_void_p),
++                            chunk,
++                            byref(read),
++                            accept=(S_OK, S_FALSE),
++                        )
++                        if read.value:
++                            handle.write(buffer.raw[: read.value])
++                        if hr == S_FALSE or read.value == 0:
++                            break
++
++    def copy_tree(self, entry: Entry, destination: Path) -> None:
++        """Copy a file, or a folder and everything below it."""
++        if entry.is_folder:
++            destination.mkdir(parents=True, exist_ok=True)
++            for child in self.children(entry.oid):
++                self.copy_tree(child, destination / child.name)
+         else:
+-            self._download(oid, dst_exact)
++            self.download(entry, destination)
++
++    # -- writing ------------------------------------------------------------
++
++    def upload(self, parent: Entry, name: str, source: Path) -> None:
++        """Create the file ``name`` in folder ``parent`` with the bytes of
++        ``source``.
++
++        MTP creates a file in one go: its properties first (parent, name,
++        size, type), then its data through a stream, and the object only
++        exists once the stream is committed. The properties are the ones
++        Microsoft's WPD sample sets for a new file; the name without its
++        extension goes to WPD_OBJECT_NAME, the full name to
++        WPD_OBJECT_ORIGINAL_FILE_NAME, which is the file name on the device."""
++        size = source.stat().st_size
++        stream_out, wrap_stream = _out_object("IStream")
++        optimal = c_uint32(0)
++        cookie = c_void_p()
++        with _create(CLSID_PortableDeviceValues, IID_IPortableDeviceValues, "IPortableDeviceValues") as values:
++            _set_string(values, KEY_PARENT_ID, parent.oid)
++            _set_uint64(values, KEY_SIZE, size)
++            _set_string(values, KEY_ORIGINAL_FILE_NAME, name)
++            _set_string(values, KEY_NAME, os.path.splitext(name)[0] or name)
++            _set_guid(values, KEY_CONTENT_TYPE, CONTENT_TYPE_GENERIC_FILE)
++            _set_guid(values, KEY_FORMAT, FORMAT_UNSPECIFIED)
++            self._content.call(
++                _SLOT_CONTENT_CREATE_WITH_DATA,
++                "CreateObjectWithPropertiesAndData",
++                (c_void_p, POINTER(c_void_p), POINTER(c_uint32), POINTER(c_void_p)),
++                values.address,
++                byref(stream_out),
++                byref(optimal),
++                byref(cookie),
++            )
++        _co_task_mem_free(cookie.value)  # a cancel cookie FlyPath does not use
++        self._cache.pop(parent.oid, None)
++        chunk = optimal.value or _CHUNK
++        # Released without Commit on any error: the device then drops the
++        # unfinished object.
++        with wrap_stream() as stream, open(source, "rb") as handle:
++            sent = 0
++            while True:
++                data = handle.read(chunk)
++                if not data:
++                    break
++                buffer = ctypes.create_string_buffer(data, len(data))
++                written = c_uint32(0)
++                stream.call(
++                    _SLOT_STREAM_WRITE,
++                    "Write",
++                    (c_void_p, c_uint32, POINTER(c_uint32)),
++                    ctypes.cast(buffer, c_void_p),
++                    len(data),
++                    byref(written),
++                )
++                if written.value != len(data):
++                    raise WPDError(-0x7FFFBFFB, f"IStream::Write wrote {written.value} of {len(data)} bytes")
++                sent += len(data)
++            if sent != size:
++                raise WPDError(-0x7FFFBFFB, f"{source} changed while it was sent")
++            stream.call(_SLOT_STREAM_COMMIT, "Commit", (c_uint32,), STGC_DEFAULT)
++
++    def delete(self, parent: Entry, entry: Entry) -> None:
++        """Delete one object (not recursively: a folder must be empty).
++
++        Delete() takes a collection of object ids; S_FALSE means some ids
++        could not be deleted, which for one id is a failure."""
++        with _create(
++            CLSID_PortableDevicePropVariantCollection,
++            IID_IPortableDevicePropVariantCollection,
++            "IPortableDevicePropVariantCollection",
++        ) as ids:
++            value, buffer = _string_variant(entry.oid)
++            ids.call(_SLOT_COLLECTION_ADD, "Add", (POINTER(PROPVARIANT),), byref(value))  # copies the value
++            del buffer
++            self._content.call(
++                _SLOT_CONTENT_DELETE,
++                "Delete",
++                (c_uint32, c_void_p, c_void_p),
++                PORTABLE_DEVICE_DELETE_NO_RECURSION,
++                ids.address,
++                None,  # no per-object results wanted
++            )
++        self._cache.pop(parent.oid, None)
++
++    def rename(self, parent: Entry, entry: Entry, new_name: str) -> None:
++        """Rename a file by setting WPD_OBJECT_ORIGINAL_FILE_NAME.
++
++        Only that property is set: Android accepts a new file name, but may
++        refuse WPD_OBJECT_NAME, and one refused property makes the whole call
++        return S_FALSE. The per-property results are not needed and are
++        released at once."""
++        results = c_void_p()
++        with self._properties() as properties, _create(
++            CLSID_PortableDeviceValues, IID_IPortableDeviceValues, "IPortableDeviceValues"
++        ) as values:
++            _set_string(values, KEY_ORIGINAL_FILE_NAME, new_name)
++            try:
++                properties.call(
++                    _SLOT_PROPERTIES_SET_VALUES,
++                    "SetValues",
++                    (c_wchar_p, c_void_p, POINTER(c_void_p)),
++                    entry.oid,
++                    values.address,
++                    byref(results),
++                )
++            finally:
++                if results.value:
++                    _ComPtr(results.value, "IPortableDeviceValues").release()
++        self._cache.pop(parent.oid, None)
++
++    def replace_file(self, parent: Entry, name: str, source: Path) -> None:
++        """Replace (or create) file ``name`` in ``parent``, never leaving the
++        folder without a complete copy of the file.
++
++        MTP cannot rewrite a file: the old one must be deleted and a new one
++        created. Deleting first would lose the file if the upload then failed
++        (cable pulled, RC asleep). So:
++          1. remove a temporary copy left by an earlier, interrupted replace;
++          2. upload the new file under a temporary name (name + TEMP_SUFFIX):
++             if this fails, the old file is untouched;
++          3. delete the old file;
++          4. rename the temporary copy to ``name``;
++          5. if the device refuses the rename, upload the file again under
++             its final name, then delete the temporary copy.
++        Between 3 and 4/5, the complete new file exists under the temporary
++        name, so nothing is lost even if the connection drops there."""
++        temp_name = name + TEMP_SUFFIX
++        stale = self.find(parent, temp_name)
++        if stale is not None:
++            self.delete(parent, stale)
++        self.upload(parent, temp_name, source)
++        temp = self.find(parent, temp_name)
++        if temp is None:
++            raise WPDError(-0x7FFFBFFB, f"{temp_name} is not on the device after its upload")
++        old = self.find(parent, name)
++        if old is not None and old.oid != temp.oid:
++            self.delete(parent, old)
++        try:
++            self.rename(parent, temp, name)
++            renamed = self.find(parent, name)
++            if renamed is None or renamed.name != name:
++                raise WPDError(-0x7FFFBFFB, f"the device did not rename {temp_name}")
++        except WPDError:
++            self.upload(parent, name, source)
++            temp = self.find(parent, temp_name)
++            if temp is not None:
++                self.delete(parent, temp)
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Threads: COM must be initialised in every thread that uses it. An MTPClient
+-# must be created and used in the same thread (QgsTask: inside run()).
++# Threads
+ # ---------------------------------------------------------------------------
++
++
+ def thread_init() -> None:
+-    """Initialise COM for the calling thread (not needed in the QGIS main thread)."""
+-    comtypes.CoInitializeEx(comtypes.COINIT_APARTMENTTHREADED)
++    """Initialise COM for the calling thread (MTPClient() also does it)."""
++    _co_initialize()
+ 
+ 
+ def thread_done() -> None:
+-    """Release COM for the calling thread, once its MTPClient is closed."""
+-    comtypes.CoUninitialize()
++    """Release COM for the calling thread, once its MTPClient is closed.
++
++    Only for threads that called thread_init() themselves: never in the QGIS
++    main thread, whose COM belongs to Qt."""
++    _co_uninitialize()
+ 
+ 
+ # ---------------------------------------------------------------------------
+ # MTPClient — public API
+ # ---------------------------------------------------------------------------
++
++
+ class MTPClient:
+-    """Windows WPD MTP client. Same public API as mtp_access_kio_gvfs.MTPClient."""
++    """Windows WPD MTP client. Same public API as mtp_access_kio_gvfs.MTPClient,
++    plus copy_to_device(..., overwrite) and delete().
++
++    Devices are identified by their friendly name ("DJI RC 2"). Two devices
++    with the same name get " (2)", " (3)"... added, so neither hides the other.
++    A device is opened on first use and stays open until close(): call close()
++    when done (FlyPath makes one client per operation).
++
++    Raises:
++        RuntimeError: when no WPD device is connected.
++        WPDError (an OSError): when COM or the device fails.
++    """
++
++    backend = "wpd"
+ 
+     def __init__(self):
+-        self.backend = "wpd"
+-        self._registry = {}  # friendly_name -> (device_id, _WPDDevice|None)
+-        mgr = comtypes.client.CreateObject(CLSID_PortableDeviceManager, interface=IPortableDeviceManager)
+-        for dev_id in _list_device_ids(mgr):
+-            name = _get_friendly_name(mgr, dev_id)
+-            self._registry[name] = (dev_id, None)
++        _co_initialize()
++        self._registry = {}  # label -> [PnP device id, _WPDDevice or None]
++        with _create(CLSID_PortableDeviceManager, IID_IPortableDeviceManager, "IPortableDeviceManager") as manager:
++            for pnp_id in _device_ids(manager):
++                base = _friendly_name(manager, pnp_id)
++                label, number = base, 2
++                while label in self._registry:
++                    label, number = f"{base} ({number})", number + 1
++                self._registry[label] = [pnp_id, None]
+         if not self._registry:
+             raise RuntimeError("No WPD/MTP devices found. Connect and unlock the device.")
+ 
+     def _dev(self, name: str) -> _WPDDevice:
+         if name not in self._registry:
+             raise KeyError(f"Unknown device: {name!r}")
+-        dev_id, wpd = self._registry[name]
+-        if wpd is None:
+-            wpd = _WPDDevice(dev_id, name)
+-            self._registry[name] = (dev_id, wpd)
+-        return wpd
++        slot = self._registry[name]
++        if slot[1] is None:
++            slot[1] = _WPDDevice(slot[0], name)
++        return slot[1]
++
++    # -- listing ------------------------------------------------------------
+ 
+     def list_devices(self) -> list:
+-        return list(self._registry.keys())
++        return list(self._registry)
+ 
+     def get_display_name(self, device: str) -> str:
+         return device
+ 
+     def list_root_folders(self) -> dict:
+-        return {n: self.list_folder(n, "") for n in self._registry}
++        return {name: self.list_folder(name, "") for name in self._registry}
+ 
+     def list_folder(self, device: str, path: str) -> list:
+-        return self._dev(device).list_folder(path)
++        """Names in a folder; [] when it does not exist or is a file."""
++        dev = self._dev(device)
++        entry = dev.resolve(path)
++        if entry is None or not entry.is_folder:
++            return []
++        return [child.name for child in dev.children(entry.oid)]
+ 
+-    def get_modification_time(self, device: str, path: str):
+-        """Return the modification time of a file on the device (POSIX timestamp), or None."""
++    def stat(self, device: str, path: str):
++        """(is_dir, size, modification time) of a path, or None if missing."""
+         try:
+-            return self._dev(device).get_modification_time(path)
+-        except (COMError, OSError, KeyError):
++            entry = self._dev(device).resolve(path)
++        except KeyError:
++            return None
++        if entry is None:
+             return None
++        return entry.is_folder, entry.size, entry.mtime
++
++    def get_modification_time(self, device: str, path: str):
++        info = self.stat(device, path)
++        return info[2] if info else None
+ 
+     def walk_files(self, device: str, path: str) -> list:
+-        """List the files under a folder of the device, without copying them (see _WPDDevice)."""
+-        return self._dev(device).walk_files(path)
++        """(relative path, size, modification time) of every file below a
++        folder, hidden ones (".name") left out; nothing is downloaded."""
++        dev = self._dev(device)
++        start = dev.resolve(path)
++        if start is None or not start.is_folder:
++            return []
++        files, folders = [], [(start, "")]
++        while folders:
++            folder, relative = folders.pop()
++            for child in dev.children(folder.oid):
++                if child.name.startswith("."):
++                    continue
++                child_path = f"{relative}/{child.name}" if relative else child.name
++                if child.is_folder:
++                    folders.append((child, child_path))
++                else:
++                    files.append((child_path, child.size, child.mtime))
++        return sorted(files)
+ 
+     def close(self) -> None:
+-        """Close the open device connections."""
+-        for name, (dev_id, wpd) in list(self._registry.items()):
+-            if wpd is not None:
+-                wpd.close()
+-                self._registry[name] = (dev_id, None)
++        """Close every open device connection."""
++        for slot in self._registry.values():
++            if slot[1] is not None:
++                slot[1].close()
++                slot[1] = None
++
++    # -- copy: device -> host -----------------------------------------------
+ 
+-    def copy_from_device(self, device: str, src_path: str, dst_local: str):
++    def copy_from_device(self, device: str, src_path: str, dst_local: str) -> None:
+         self.copy_from_device_to_exact(device, src_path, str(Path(dst_local) / Path(src_path).name))
+ 
+-    def copy_from_device_to_exact(self, device: str, src_path: str, dst_exact: str):
+-        self._dev(device).copy_subtree(src_path, Path(dst_exact))
++    def copy_from_device_to_exact(self, device: str, src_path: str, dst_exact: str) -> None:
++        """Copy a file to exactly ``dst_exact``, or a folder's contents into it."""
++        dev = self._dev(device)
++        entry = dev.resolve(src_path)
++        if entry is None:
++            raise FileNotFoundError(f"Not found on {device!r}: {src_path!r}")
++        dev.copy_tree(entry, Path(dst_exact))
++
++    # -- copy: host -> device -----------------------------------------------
++
++    def copy_to_device(self, src_local: str, device: str, dst_path: str, overwrite: bool = False) -> None:
++        """Copy one local file to ``dst_path`` (folder path + file name).
++
++        The folder must exist. With ``overwrite``, an existing file is
++        replaced safely (see _WPDDevice.replace_file); without it, an existing
++        file raises FileExistsError. Folders are not uploaded: FlyPath only
++        sends files.
++        """
++        source = Path(src_local)
++        if not source.is_file():
++            raise FileNotFoundError(f"Not a file: {src_local}")
++        folder, _, name = dst_path.replace("\\", "/").strip("/").rpartition("/")
++        if not name:
++            raise ValueError(f"No file name in {dst_path!r}")
++        dev = self._dev(device)
++        parent = dev.resolve_folder(folder)
++        if overwrite:
++            dev.replace_file(parent, name, source)
++            return
++        if dev.find(parent, name) is not None:
++            raise FileExistsError(f"Already on {device!r}: {dst_path!r}")
++        dev.upload(parent, name, source)
++
++    def delete(self, device: str, path: str) -> None:
++        """Delete one file (or empty folder) of the device."""
++        dev = self._dev(device)
++        folder, _, name = path.replace("\\", "/").strip("/").rpartition("/")
++        parent = dev.resolve_folder(folder)
++        entry = dev.find(parent, name)
++        if entry is None:
++            raise FileNotFoundError(f"Not found on {device!r}: {path!r}")
++        dev.delete(parent, entry)
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Self-test
++# Self-test (lists the devices and their storages; writes nothing)
+ # ---------------------------------------------------------------------------
++
+ if __name__ == "__main__":
+     client = MTPClient()
+-    print("Devices:", client.list_devices())
+-    for dev, folders in client.list_root_folders().items():
+-        print(f" {dev}: {folders}")
++    try:
++        print("Devices:", client.list_devices())
++        for dev, folders in client.list_root_folders().items():
++            print(f" {dev}: {folders}")
++    finally:
++        client.close()
+diff --git a/tests/test_windows_mtp.py b/tests/test_windows_mtp.py
+new file mode 100644
+index 0000000..440d5d5
+--- /dev/null
++++ b/tests/test_windows_mtp.py
+@@ -0,0 +1,678 @@
++"""Checks for extra_packages/mtp_access_windows (WPD in pure ctypes), on any OS.
++
++Windows is not needed: the test builds *fake WPD COM objects* in memory, with
++real vtables of C function pointers (ctypes callbacks), so the module's own
++code runs unchanged: pointer handling, out-parameters, PROPVARIANTs, streams,
++CoTaskMem strings, Release calls. Only ole32's four functions are replaced.
++
++The fake interfaces are declared below as method lists in the order of the
++Windows SDK headers, independently of the _SLOT_* constants of the module,
++so a wrong slot in the module calls the wrong fake method and fails here.
++
++What this cannot prove: that the real Windows headers have the same order and
++GUIDs as written here. tools/check_mtp_windows.py checks that on Windows.
++
++Every test also checks that nothing leaks: each fake object must be released
++exactly as often as it was handed out, and every string or GUID the "API"
++allocated must be freed (CoTaskMemFree or PropVariantClear).
++"""
++
++import ctypes
++from ctypes import POINTER, Structure, c_int32, c_uint32, c_void_p, c_wchar_p
++import importlib.util
++import os
++from pathlib import Path
++import tempfile
++import zipfile
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++_SPEC = importlib.util.spec_from_file_location(
++    'mtp_access_windows_under_test',
++    ROOT / 'extra_packages' / 'mtp_access_windows' / 'mtp_access_windows.py')
++wpd = importlib.util.module_from_spec(_SPEC)
++_SPEC.loader.exec_module(wpd)
++
++S_OK, S_FALSE, E_FAIL, E_NOTIMPL = 0, 1, -0x7FFFBFFB, -0x7FFFBFFF
++HRESULT = c_int32
++PKEY = POINTER(wpd.PROPERTYKEY)
++PVAR = POINTER(wpd.PROPVARIANT)
++OUT = POINTER(c_void_p)
++U32P = POINTER(c_uint32)
++
++# GUIDs written out again here, from PortableDevice*.h, to catch typos in the module.
++GUIDS = {
++    'CLSID_PortableDeviceManager': '0af10cec-2ecd-4b92-9581-34f6ae0637f3',
++    'IID_IPortableDeviceManager': 'a1567595-4c2f-4574-a6fa-ecef917b9a40',
++    'CLSID_PortableDevice': '728a21c5-3d9e-48d7-9810-864848f0f404',
++    'IID_IPortableDevice': '625e2df8-6392-4cf0-9ad1-3cfa5f17775c',
++    'CLSID_PortableDeviceValues': '0c15d503-d017-47ce-9016-7b3f978721cc',
++    'IID_IPortableDeviceValues': '6848f6f2-3155-4f86-b6f5-263eeeab3143',
++    'CLSID_PortableDevicePropVariantCollection': '08a99e2f-6d6d-4b80-af5a-baf2bcbe4cb9',
++    'IID_IPortableDevicePropVariantCollection': '89b2e422-4f1b-4316-bcef-a44afea83eb3',
++}
++FOLDER = '27e2e392-a111-48e0-ab0c-e17705a05f85'
++FUNCTIONAL = '99ed0160-17ff-4c44-9d98-1d7a6f941921'
++GENERIC_FILE = '0085e0a6-8d34-45d7-bc5c-447e59c73d48'
++OBJECT_FMTID = 'ef6b490d-5cd8-437a-affc-da8b60ee4a3c'
++PID = {'parent': 3, 'name': 4, 'format': 6, 'type': 7, 'size': 11, 'file': 12, 'modified': 19}
++
++
++def _text(guid_struct):
++    import uuid
++    return str(uuid.UUID(bytes_le=bytes(guid_struct)))
++
++
++# ── Fake COM plumbing ─────────────────────────────────────────────────────
++
++class World:
++    """Everything the fake API owns, to check for leaks at the end."""
++
++    def __init__(self):
++        self.objects = {}        # address -> FakeObject still referenced
++        self.allocated = {}      # address -> buffer handed out as CoTaskMem
++        self.calls = []
++
++    def alloc_string(self, text):
++        buffer = ctypes.create_unicode_buffer(text)
++        self.allocated[ctypes.addressof(buffer)] = buffer
++        return ctypes.addressof(buffer)
++
++    def alloc_guid(self, raw):
++        buffer = wpd.GUID.from_buffer_copy(raw)
++        self.allocated[ctypes.addressof(buffer)] = buffer
++        return ctypes.addressof(buffer)
++
++    def free(self, address):
++        assert address in self.allocated, 'freeing memory the API did not allocate'
++        del self.allocated[address]
++
++    def assert_clean(self):
++        leaked = {obj.interface for obj in self.objects.values()}
++        assert not leaked, f'COM objects never released: {leaked}'
++        assert not self.allocated, f'{len(self.allocated)} API allocations never freed'
++
++
++class _Struct(Structure):
++    _fields_ = [('vtable', c_void_p)]
++
++
++class FakeObject:
++    """A COM object: IUnknown + the methods given, in vtable order.
++
++    `methods` is a list of (name, argtypes) in header order after IUnknown;
++    the Python method of that name implements it, or the call fails the test."""
++
++    METHODS = []
++    interface = 'IUnknown'
++
++    def __init__(self, world):
++        self.world = world
++        self.refs = 1
++        table = [('QueryInterface', (c_void_p, OUT)), ('AddRef', ()), ('Release', ())] + self.METHODS
++        self._callbacks = []
++        for name, argtypes in table:
++            restype = c_uint32 if name in ('AddRef', 'Release') else HRESULT
++            self._callbacks.append(ctypes.CFUNCTYPE(restype, c_void_p, *argtypes)(self._dispatch(name)))
++        self._vtable = (c_void_p * len(table))(*[ctypes.cast(cb, c_void_p) for cb in self._callbacks])
++        self._struct = _Struct(ctypes.cast(self._vtable, c_void_p))
++        self.address = ctypes.addressof(self._struct)
++        world.objects[self.address] = self
++
++    def _dispatch(self, name):
++        def call(this, *args):
++            assert this == self.address, f'{self.interface}::{name} called on the wrong object'
++            self.world.calls.append(f'{self.interface}::{name}')
++            method = getattr(self, name, None)
++            if method is None:
++                pytest.fail(f'unexpected call {self.interface}::{name}')
++            return method(*args)
++        return call
++
++    def QueryInterface(self, _iid, _out):
++        return E_NOTIMPL
++
++    def AddRef(self):
++        self.refs += 1
++        return self.refs
++
++    def Release(self):
++        self.refs -= 1
++        assert self.refs >= 0, f'{self.interface} released too often'
++        if self.refs == 0:
++            self.world.objects.pop(self.address, None)
++        return self.refs
++
++    def hand_out(self, out_pointer):
++        """Write this object into an out-parameter (the caller owns one ref)."""
++        out_pointer[0] = self.address
++        return S_OK
++
++
++def placeholder(name):
++    return (name, (c_void_p,))
++
++
++# ── The fake device tree ──────────────────────────────────────────────────
++
++class Node:
++    def __init__(self, oid, name, kind, parent=None, data=b'', mtime=45000.5):
++        self.oid, self.name, self.kind, self.parent = oid, name, kind, parent
++        self.data, self.mtime = data, mtime
++
++
++class Device:
++    """One MTP device: a tree of nodes, plus failure switches for tests."""
++
++    def __init__(self, name):
++        self.name = name
++        self.nodes = {'DEVICE': Node('DEVICE', name, 'device')}
++        self.counter = 0
++        self.rename_allowed = True
++        self.fail_write_after = None     # bytes; None = never
++        self.opened = False
++
++    def add(self, parent_oid, name, kind, data=b''):
++        self.counter += 1
++        oid = f'o{self.counter}'
++        self.nodes[oid] = Node(oid, name, kind, parent_oid, data)
++        return oid
++
++    def path(self, path):
++        current = 'DEVICE'
++        for part in path.split('/'):
++            current = next(n.oid for n in self.nodes.values() if n.parent == current and n.name == part)
++        return current
++
++    def children(self, oid):
++        return sorted((n for n in self.nodes.values() if n.parent == oid), key=lambda n: n.name)
++
++    def names(self, path):
++        return [n.name for n in self.children(self.path(path))]
++
++
++def rc_device(name='DJI RC 2'):
++    device = Device(name)
++    storage = device.add('DEVICE', 'Internal shared storage', 'storage')
++    parent = storage
++    for part in ['Android', 'data', 'dji.go.v5', 'files', 'waypoint']:
++        parent = device.add(parent, part, 'folder')
++    mission = device.add(parent, 'uuid-1', 'folder')
++    device.add(mission, 'uuid-1.kmz', 'file', b'old mission')
++    device.add(storage, 'Download', 'folder')
++    return device
++
++
++# ── Fake interfaces (method order from the SDK headers) ───────────────────
++
++class Values(FakeObject):
++    interface = 'IPortableDeviceValues'
++    METHODS = [('GetCount', (U32P,)), placeholder('GetAt'),
++               ('SetValue', (PKEY, PVAR)), ('GetValue', (PKEY, PVAR))]
++
++    def __init__(self, world, items=None):
++        super().__init__(world)
++        self.items = dict(items or {})       # (fmtid text, pid) -> (kind, value)
++
++    def key(self, pkey):
++        return (_text(pkey.contents.fmtid), pkey.contents.pid)
++
++    def SetValue(self, pkey, pvar):
++        value = pvar.contents
++        if value.vt == wpd.VT_LPWSTR:
++            self.items[self.key(pkey)] = ('str', ctypes.wstring_at(value.value.pointer))
++        elif value.vt == wpd.VT_CLSID:
++            self.items[self.key(pkey)] = ('guid', ctypes.string_at(value.value.pointer, 16))
++        elif value.vt == wpd.VT_UI8:
++            self.items[self.key(pkey)] = ('u64', value.value.uint64)
++        else:
++            pytest.fail(f'unexpected VT {value.vt}')
++        return S_OK
++
++    def GetValue(self, pkey, pvar):
++        item = self.items.get(self.key(pkey))
++        if item is None:
++            return E_FAIL
++        kind, value = item
++        out = pvar.contents
++        if kind == 'str':
++            out.vt, out.value.pointer = wpd.VT_LPWSTR, self.world.alloc_string(value)
++        elif kind == 'guid':
++            out.vt, out.value.pointer = wpd.VT_CLSID, self.world.alloc_guid(value)
++        elif kind == 'u64':
++            out.vt, out.value.uint64 = wpd.VT_UI8, value
++        elif kind == 'date':
++            out.vt, out.value.double = wpd.VT_DATE, value
++        return S_OK
++
++    def get(self, name):
++        item = self.items.get((OBJECT_FMTID, PID[name]))
++        return item[1] if item else None
++
++
++class Collection(FakeObject):
++    interface = 'IPortableDevicePropVariantCollection'
++    METHODS = [('GetCount', (U32P,)), placeholder('GetAt'), ('Add', (PVAR,))]
++
++    def __init__(self, world):
++        super().__init__(world)
++        self.items = []
++
++    def Add(self, pvar):
++        assert pvar.contents.vt == wpd.VT_LPWSTR
++        self.items.append(ctypes.wstring_at(pvar.contents.value.pointer))
++        return S_OK
++
++
++class Enum(FakeObject):
++    interface = 'IEnumPortableDeviceObjectIDs'
++    METHODS = [('Next', (c_uint32, c_void_p, U32P)), placeholder('Skip'), placeholder('Reset'),
++               placeholder('Clone'), placeholder('Cancel')]
++
++    def __init__(self, world, ids):
++        super().__init__(world)
++        self.ids = list(ids)
++
++    def Next(self, count, array, fetched):
++        batch, self.ids = self.ids[:count], self.ids[count:]
++        slots = ctypes.cast(array, POINTER(c_void_p))
++        for index, oid in enumerate(batch):
++            slots[index] = self.world.alloc_string(oid)
++        fetched[0] = len(batch)
++        return S_OK if len(batch) == count else S_FALSE
++
++
++class Stream(FakeObject):
++    interface = 'IStream'
++    METHODS = [('Read', (c_void_p, c_uint32, U32P)), ('Write', (c_void_p, c_uint32, U32P)),
++               placeholder('Seek'), placeholder('SetSize'), placeholder('CopyTo'),
++               ('Commit', (c_uint32,)), placeholder('Revert')]
++
++    def __init__(self, world, device, data=b'', on_commit=None):
++        super().__init__(world)
++        self.device, self.data, self.position = device, data, 0
++        self.received, self.on_commit = b'', on_commit
++
++    def Read(self, buffer, size, read):
++        chunk = self.data[self.position:self.position + size]
++        ctypes.memmove(buffer, chunk, len(chunk))
++        self.position += len(chunk)
++        read[0] = len(chunk)
++        return S_OK if len(chunk) == size else S_FALSE
++
++    def Write(self, buffer, size, written):
++        limit = self.device.fail_write_after
++        if limit is not None and len(self.received) + size > limit:
++            return E_FAIL
++        self.received += ctypes.string_at(buffer, size)
++        written[0] = size
++        return S_OK
++
++    def Commit(self, flags):
++        assert flags == 0
++        self.on_commit(self.received)
++        return S_OK
++
++
++class Resources(FakeObject):
++    interface = 'IPortableDeviceResources'
++    METHODS = [placeholder('GetSupportedResources'), placeholder('GetResourceAttributes'),
++               ('GetStream', (c_wchar_p, PKEY, c_uint32, U32P, OUT))]
++
++    def __init__(self, world, device):
++        super().__init__(world)
++        self.device = device
++
++    def GetStream(self, oid, pkey, mode, optimal, out):
++        assert _text(pkey.contents.fmtid) == 'e81e79be-34f0-41bf-b53f-f1a06ae87842'
++        assert mode == wpd.STGM_READ
++        optimal[0] = 4             # tiny blocks: the read loop must go round
++        return Stream(self.world, self.device, self.device.nodes[oid].data).hand_out(out)
++
++
++class Properties(FakeObject):
++    interface = 'IPortableDeviceProperties'
++    METHODS = [placeholder('GetSupportedProperties'), placeholder('GetPropertyAttributes'),
++               ('GetValues', (c_wchar_p, c_void_p, OUT)), ('SetValues', (c_wchar_p, c_void_p, OUT))]
++
++    def __init__(self, world, device):
++        super().__init__(world)
++        self.device = device
++
++    def GetValues(self, oid, keys, out):
++        assert keys is None
++        node = self.device.nodes[oid]
++        kind = {'storage': FUNCTIONAL, 'folder': FOLDER, 'file': GENERIC_FILE}[node.kind]
++        items = {(OBJECT_FMTID, PID['name']): ('str', node.name if node.kind != 'file' else node.name.split('.')[0]),
++                 (OBJECT_FMTID, PID['type']): ('guid', ctypes.string_at(ctypes.addressof(wpd.guid(kind)), 16)),
++                 (OBJECT_FMTID, PID['modified']): ('date', node.mtime)}
++        if node.kind != 'storage':
++            items[(OBJECT_FMTID, PID['file'])] = ('str', node.name)
++        if node.kind == 'file':
++            items[(OBJECT_FMTID, PID['size'])] = ('u64', len(node.data))
++        return Values(self.world, items).hand_out(out)
++
++    def SetValues(self, oid, values_address, results):
++        values = self.world.objects[values_address]
++        Values(self.world).hand_out(results)
++        if not self.device.rename_allowed:
++            return S_FALSE
++        self.device.nodes[oid].name = values.get('file')
++        return S_OK
++
++
++class Content(FakeObject):
++    interface = 'IPortableDeviceContent'
++    METHODS = [('EnumObjects', (c_uint32, c_wchar_p, c_void_p, OUT)), ('Properties', (OUT,)),
++               ('Transfer', (OUT,)), placeholder('CreateObjectWithPropertiesOnly'),
++               ('CreateObjectWithPropertiesAndData', (c_void_p, OUT, U32P, OUT)),
++               ('Delete', (c_uint32, c_void_p, c_void_p))]
++
++    def __init__(self, world, device):
++        super().__init__(world)
++        self.device = device
++
++    def EnumObjects(self, flags, parent, filter_values, out):
++        assert flags == 0 and filter_values is None
++        return Enum(self.world, [n.oid for n in self.device.children(parent)]).hand_out(out)
++
++    def Properties(self, out):
++        return Properties(self.world, self.device).hand_out(out)
++
++    def Transfer(self, out):
++        return Resources(self.world, self.device).hand_out(out)
++
++    def CreateObjectWithPropertiesAndData(self, values_address, out, optimal, cookie):
++        values = self.world.objects[values_address]
++        parent, name = values.get('parent'), values.get('file')
++        assert values.get('name') == os.path.splitext(name)[0]
++        assert values.get('type') == ctypes.string_at(ctypes.addressof(wpd.guid(GENERIC_FILE)), 16)
++        assert values.get('format') is not None
++        size = values.get('size')
++        if any(n.name == name for n in self.device.children(parent)):
++            return E_FAIL                      # MTP refuses a second file of the same name
++
++        def commit(data):
++            assert len(data) == size
++            self.device.add(parent, name, 'file', data)
++
++        optimal[0] = 5
++        cookie[0] = self.world.alloc_string('cookie')
++        return Stream(self.world, self.device, on_commit=commit).hand_out(out)
++
++    def Delete(self, options, ids_address, results):
++        assert options == 0 and results is None
++        for oid in self.world.objects[ids_address].items:
++            del self.device.nodes[oid]
++        return S_OK
++
++
++class PortableDevice(FakeObject):
++    interface = 'IPortableDevice'
++    METHODS = [('Open', (c_wchar_p, c_void_p)), placeholder('SendCommand'), ('Content', (OUT,)),
++               placeholder('Capabilities'), placeholder('Cancel'), ('Close', ())]
++
++    def __init__(self, world, devices):
++        super().__init__(world)
++        self.devices, self.device = devices, None
++
++    def Open(self, pnp_id, info):
++        assert isinstance(self.world.objects[info], Values)
++        self.device = self.devices[pnp_id]
++        self.device.opened = True
++        return S_OK
++
++    def Content(self, out):
++        return Content(self.world, self.device).hand_out(out)
++
++    def Close(self):
++        self.device.opened = False
++        return S_OK
++
++
++class Manager(FakeObject):
++    interface = 'IPortableDeviceManager'
++    METHODS = [('GetDevices', (c_void_p, U32P)), placeholder('RefreshDeviceList'),
++               ('GetDeviceFriendlyName', (c_wchar_p, c_void_p, U32P))]
++
++    def __init__(self, world, devices):
++        super().__init__(world)
++        self.devices = devices
++
++    def GetDevices(self, array, count):
++        ids = list(self.devices)
++        if array:
++            slots = ctypes.cast(array, POINTER(c_void_p))
++            for index, pnp_id in enumerate(ids[:count[0]]):
++                slots[index] = self.world.alloc_string(pnp_id)
++        count[0] = len(ids)
++        return S_OK
++
++    def GetDeviceFriendlyName(self, pnp_id, buffer, length):
++        name = self.devices[pnp_id].name
++        if buffer:
++            assert length[0] >= len(name) + 1
++            ctypes.memmove(buffer, ctypes.create_unicode_buffer(name), (len(name) + 1) * ctypes.sizeof(ctypes.c_wchar))
++        length[0] = len(name) + 1
++        return S_OK
++
++
++# ── Fixture: plug the fakes into the module ───────────────────────────────
++
++@pytest.fixture
++def fake(monkeypatch):
++    world = World()
++    world.devices = {}
++
++    def create(clsid, iid):
++        clsid, iid = _text(clsid), _text(iid)
++        for prefix, cls in (('PortableDeviceManager', Manager), ('PortableDevice', PortableDevice),
++                            ('PortableDeviceValues', Values),
++                            ('PortableDevicePropVariantCollection', Collection)):
++            if clsid == GUIDS['CLSID_' + prefix]:
++                assert iid == GUIDS['IID_I' + prefix], f'wrong IID for {prefix}'
++                if cls in (Manager, PortableDevice):
++                    return cls(world, world.devices).address
++                return cls(world).address
++        pytest.fail(f'unexpected CoCreateInstance {clsid}')
++
++    def clear(value):
++        if value.vt in (wpd.VT_LPWSTR, wpd.VT_CLSID) and value.value.pointer:
++            world.free(value.value.pointer)
++        value.vt = wpd.VT_EMPTY
++
++    monkeypatch.setattr(wpd, '_co_initialize', lambda: None)
++    monkeypatch.setattr(wpd, '_co_create_instance', create)
++    monkeypatch.setattr(wpd, '_co_task_mem_free', lambda address: address and world.free(address))
++    monkeypatch.setattr(wpd, '_prop_variant_clear', clear)
++    return world
++
++
++def _local(data):
++    handle, path = tempfile.mkstemp(suffix='.kmz')
++    os.write(handle, data)
++    os.close(handle)
++    return path
++
++
++WAYPOINT = 'Internal shared storage/Android/data/dji.go.v5/files/waypoint'
++
++
++# ── Tests ─────────────────────────────────────────────────────────────────
++
++def test_structures_have_the_windows_sizes():
++    assert ctypes.sizeof(wpd.GUID) == 16
++    assert ctypes.sizeof(wpd.PROPERTYKEY) == 20
++    assert ctypes.sizeof(wpd.PROPVARIANT) == 24       # 64-bit Windows
++    assert ctypes.sizeof(c_void_p) == 8
++
++
++def test_module_guids_match_the_headers():
++    for name, text in GUIDS.items():
++        assert _text(getattr(wpd, name)) == text, name
++
++
++def test_lists_devices_and_folders(fake):
++    fake.devices.update({'usb#1': rc_device(), 'usb#2': rc_device(), 'usb#3': Device('Pixel 9')})
++    client = wpd.MTPClient()
++    try:
++        assert client.list_devices() == ['DJI RC 2', 'DJI RC 2 (2)', 'Pixel 9']
++        assert client.list_folder('DJI RC 2', '') == ['Internal shared storage']
++        assert client.list_folder('DJI RC 2', 'Internal shared storage') == ['Android', 'Download']
++        assert client.list_folder('DJI RC 2', WAYPOINT + '/uuid-1') == ['uuid-1.kmz']
++        assert client.list_folder('DJI RC 2', 'internal shared storage/android') == ['data']   # case
++        assert client.list_folder('DJI RC 2', 'Nope') == []
++        is_dir, size, mtime = client.stat('DJI RC 2', WAYPOINT + '/uuid-1/uuid-1.kmz')
++        assert (is_dir, size) == (False, len(b'old mission'))
++        assert mtime == pytest.approx((45000.5 - 25569.0) * 86400.0)
++        assert client.stat('DJI RC 2', WAYPOINT)[0] is True
++        assert client.stat('DJI RC 2', 'Nope') is None
++        assert client.walk_files('DJI RC 2', 'Internal shared storage/Android')[0][0] == \
++            'data/dji.go.v5/files/waypoint/uuid-1/uuid-1.kmz'
++    finally:
++        client.close()
++    fake.assert_clean()
++    assert not fake.devices['usb#1'].opened
++
++
++def test_downloads_files_and_folders(fake):
++    fake.devices['usb#1'] = rc_device()
++    client = wpd.MTPClient()
++    with tempfile.TemporaryDirectory() as temp:
++        try:
++            client.copy_from_device_to_exact('DJI RC 2', WAYPOINT + '/uuid-1/uuid-1.kmz', temp + '/a.kmz')
++            client.copy_from_device_to_exact('DJI RC 2', WAYPOINT, temp + '/tree')
++            with pytest.raises(FileNotFoundError):
++                client.copy_from_device_to_exact('DJI RC 2', 'Nope', temp + '/x')
++        finally:
++            client.close()
++        assert Path(temp, 'a.kmz').read_bytes() == b'old mission'
++        assert Path(temp, 'tree', 'uuid-1', 'uuid-1.kmz').read_bytes() == b'old mission'
++    fake.assert_clean()
++
++
++def test_uploads_a_new_file_and_refuses_an_existing_one(fake):
++    device = fake.devices['usb#1'] = rc_device()
++    source = _local(b'a new mission file')
++    client = wpd.MTPClient()
++    try:
++        client.copy_to_device(source, 'DJI RC 2', 'Internal shared storage/Download/Survey.kmz')
++        assert client.list_folder('DJI RC 2', 'Internal shared storage/Download') == ['Survey.kmz']
++        with pytest.raises(FileExistsError):
++            client.copy_to_device(source, 'DJI RC 2', 'Internal shared storage/Download/Survey.kmz')
++        with pytest.raises(FileNotFoundError):
++            client.copy_to_device(source, 'DJI RC 2', 'Internal shared storage/Nope/Survey.kmz')
++    finally:
++        client.close()
++        os.remove(source)
++    node = next(n for n in device.nodes.values() if n.name == 'Survey.kmz')
++    assert node.data == b'a new mission file'
++    fake.assert_clean()
++
++
++def test_replaces_a_file_through_a_temporary_copy(fake):
++    device = fake.devices['usb#1'] = rc_device()
++    mission = WAYPOINT + '/uuid-1'
++    # A temporary copy left behind by an interrupted replace is cleaned up.
++    device.add(device.path(mission), 'uuid-1.kmz' + wpd.TEMP_SUFFIX, 'file', b'stale')
++    source = _local(b'the replacement mission')
++    client = wpd.MTPClient()
++    try:
++        client.copy_to_device(source, 'DJI RC 2', mission + '/uuid-1.kmz', overwrite=True)
++        assert client.list_folder('DJI RC 2', mission) == ['uuid-1.kmz']
++    finally:
++        client.close()
++        os.remove(source)
++    assert [(n.name, n.data) for n in device.children(device.path(mission))] == \
++        [('uuid-1.kmz', b'the replacement mission')]
++    assert 'IPortableDeviceProperties::SetValues' in fake.calls
++    fake.assert_clean()
++
++
++def test_replace_falls_back_when_the_device_refuses_renaming(fake):
++    device = fake.devices['usb#1'] = rc_device()
++    device.rename_allowed = False
++    mission = WAYPOINT + '/uuid-1'
++    source = _local(b'the replacement mission')
++    client = wpd.MTPClient()
++    try:
++        client.copy_to_device(source, 'DJI RC 2', mission + '/uuid-1.kmz', overwrite=True)
++    finally:
++        client.close()
++        os.remove(source)
++    assert [(n.name, n.data) for n in device.children(device.path(mission))] == \
++        [('uuid-1.kmz', b'the replacement mission')]
++    fake.assert_clean()
++
++
++def test_a_failed_upload_leaves_the_old_file_alone(fake):
++    device = fake.devices['usb#1'] = rc_device()
++    device.fail_write_after = 6
++    mission = WAYPOINT + '/uuid-1'
++    source = _local(b'the replacement mission')
++    client = wpd.MTPClient()
++    try:
++        with pytest.raises(wpd.WPDError) as error:
++            client.copy_to_device(source, 'DJI RC 2', mission + '/uuid-1.kmz', overwrite=True)
++        assert isinstance(error.value, OSError)
++        assert 'IStream::Write' in str(error.value)
++    finally:
++        client.close()
++        os.remove(source)
++    assert [(n.name, n.data) for n in device.children(device.path(mission))] == \
++        [('uuid-1.kmz', b'old mission')]
++    fake.assert_clean()
++
++
++def test_deletes_a_file(fake):
++    device = fake.devices['usb#1'] = rc_device()
++    client = wpd.MTPClient()
++    try:
++        client.delete('DJI RC 2', WAYPOINT + '/uuid-1/uuid-1.kmz')
++        assert client.list_folder('DJI RC 2', WAYPOINT + '/uuid-1') == []
++        with pytest.raises(FileNotFoundError):
++            client.delete('DJI RC 2', WAYPOINT + '/uuid-1/uuid-1.kmz')
++    finally:
++        client.close()
++    assert device.children(device.path(WAYPOINT + '/uuid-1')) == []
++    fake.assert_clean()
++
++
++def test_no_device_is_a_runtime_error(fake):
++    with pytest.raises(RuntimeError):
++        wpd.MTPClient()
++    fake.assert_clean()
++
++
++def test_windows_check_script_runs_on_the_fake_rc(fake, monkeypatch, capsys):
++    """tools/check_mtp_windows.py, read-only then --write, against the fake RC:
++    its own logic is checked here; on Windows it checks the real API."""
++    spec = importlib.util.spec_from_file_location('check_mtp_windows', ROOT / 'tools' / 'check_mtp_windows.py')
++    script = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(script)
++    uuid = '6f1c2a9e-0d4b-4c43-9d55-1b2a3c4d5e6f'
++    device = fake.devices['usb#1'] = rc_device()
++    mission = device.add(device.path(WAYPOINT), uuid, 'folder')
++    kmz = tempfile.mktemp()
++    with zipfile.ZipFile(kmz, 'w') as archive:
++        archive.writestr('wpmz/template.kml', '<wpml:createTime>1700000000000</wpml:createTime>')
++    device.add(mission, uuid + '.kmz', 'file', Path(kmz).read_bytes())
++    os.remove(kmz)
++    original = Path(tempfile.mktemp())
++    original.write_bytes(device.nodes[device.path(f'{WAYPOINT}/{uuid}/{uuid}.kmz')].data)
++    monkeypatch.setattr(script, 'load_module', lambda: wpd)
++    monkeypatch.setattr(script.sys, 'platform', 'win32')
++
++    monkeypatch.setattr(script.sys, 'argv', ['check'])
++    assert script.main() == 0
++    monkeypatch.setattr(script.sys, 'argv', ['check', '--write'])
++    assert script.main() == 0, capsys.readouterr().out
++
++    output = capsys.readouterr().out
++    assert 'OK  safe replace' in output and 'OK  delete' in output
++    assert device.names(f'{WAYPOINT}/{uuid}') == [uuid + '.kmz']
++    assert device.nodes[device.path(f'{WAYPOINT}/{uuid}/{uuid}.kmz')].data == original.read_bytes()
++    assert device.names('Internal shared storage/Download') == []
++    original.unlink()
++    fake.assert_clean()
+diff --git a/tools/check_mtp_windows.py b/tools/check_mtp_windows.py
+new file mode 100644
+index 0000000..7636191
+--- /dev/null
++++ b/tools/check_mtp_windows.py
+@@ -0,0 +1,236 @@
++"""Check extra_packages/mtp_access_windows against a real DJI RC, outside QGIS.
++
++Why outside QGIS: the module calls Windows COM methods by their position in
++the vtable. If a position or a signature were wrong, Python would not raise
++an error, the process would crash. Run here, a crash only stops this script,
++and the last "..." line printed shows which call it was.
++
++Usage, from the OSGeo4W Shell (Start menu > QGIS > OSGeo4W Shell), in the
++FlyPath folder, with the RC connected by USB, unlocked, file transfer allowed:
++
++    python tools\\check_mtp_windows.py            read only: lists, reads
++    python tools\\check_mtp_windows.py --write    also writes, see below
++    python tools\\check_mtp_windows.py --write --mission <uuid>
++
++Read only (default), nothing on the RC is changed:
++  1. lists the WPD devices and their storages;
++  2. finds the DJI Fly waypoint folder and lists the missions;
++  3. downloads each mission's KMZ and checks it is a readable KMZ.
++
++With --write, two harmless writes:
++  4. creates a small text file in the RC's Download folder, reads it back,
++     then deletes it (upload, download, delete);
++  5. downloads the KMZ of one mission (the newest, or --mission), replaces
++     it on the RC with *exactly the same bytes* (the safe replace: temporary
++     copy, delete, rename), and checks the RC then holds the same bytes.
++     The mission is unchanged; open it in DJI Fly afterwards to confirm.
++
++Send the whole output back: it holds no personal data beyond device and
++folder names.
++"""
++
++import argparse
++import hashlib
++import importlib.util
++import platform
++import struct
++import sys
++import tempfile
++import time
++import traceback
++import zipfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++MODULE = ROOT / "extra_packages" / "mtp_access_windows" / "mtp_access_windows.py"
++WAYPOINT_PARTS = ["Android", "data", "dji.go.v5", "files", "waypoint"]
++
++failures = []
++
++
++def step(text):
++    """Announce a call before making it, flushed: the last line printed before
++    a crash names the call that crashed."""
++    print(f"... {text}", flush=True)
++
++
++def ok(text):
++    print(f"OK  {text}", flush=True)
++
++
++def fail(text):
++    failures.append(text)
++    print(f"FAIL {text}", flush=True)
++    traceback.print_exc()
++    sys.stdout.flush()
++
++
++def digest(path):
++    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
++
++
++def load_module():
++    spec = importlib.util.spec_from_file_location("mtp_access_windows", MODULE)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def find_waypoint(client, device):
++    """Path of the DJI Fly waypoint folder on the device, or None."""
++    for storage in [""] + client.list_folder(device, ""):
++        base = "/".join(([storage] if storage else []) + WAYPOINT_PARTS[:-1])
++        if WAYPOINT_PARTS[-1] in client.list_folder(device, base):
++            return base + "/" + WAYPOINT_PARTS[-1]
++    return None
++
++
++def kmz_create_time(path):
++    """The mission's createTime from its KMZ, 0 when unreadable."""
++    try:
++        with zipfile.ZipFile(path) as archive:
++            text = archive.read("wpmz/template.kml").decode("utf-8", "replace")
++        start = text.find("<wpml:createTime>")
++        if start < 0:
++            return 0
++        return int(text[start + 17:text.find("</wpml:createTime>")])
++    except Exception:
++        return 0
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--write", action="store_true", help="also run the two harmless write checks")
++    parser.add_argument("--mission", help="UUID of the mission to re-send with --write (default: newest)")
++    args = parser.parse_args()
++
++    print(f"Python {sys.version.split()[0]} {struct.calcsize('P') * 8}-bit, {platform.platform()}")
++    if sys.platform != "win32":
++        print("This check needs Windows.")
++        return 2
++
++    step("loading the module")
++    wpd = load_module()
++    ok(f"module loaded from {MODULE}")
++
++    step("CoInitializeEx + IPortableDeviceManager (CoCreateInstance, GetDevices, GetDeviceFriendlyName)")
++    try:
++        client = wpd.MTPClient()
++    except RuntimeError as exc:
++        print(f"No device: {exc}")
++        return 1
++    try:
++        devices = client.list_devices()
++        ok(f"devices: {devices}")
++
++        rc = None
++        for device in devices:
++            step(f"{device}: IPortableDevice Open/Content, EnumObjects/Next, GetValues on the root")
++            try:
++                storages = client.list_folder(device, "")
++                ok(f"{device}: storages {storages}")
++            except Exception:
++                fail(f"{device}: listing the root")
++                continue
++            step(f"{device}: looking for the DJI Fly waypoint folder")
++            try:
++                waypoint = find_waypoint(client, device)
++            except Exception:
++                fail(f"{device}: looking for the waypoint folder")
++                continue
++            if waypoint:
++                ok(f"{device}: waypoint folder {waypoint}")
++                rc = rc or (device, waypoint)
++            else:
++                print(f"    {device}: no DJI Fly waypoint folder")
++
++        if rc is None:
++            print("No DJI Fly waypoint folder on any device: stopping here.")
++            return 1 if failures else 0
++        device, waypoint = rc
++
++        step("listing the missions (folder names, stat)")
++        names = client.list_folder(device, waypoint)
++        uuids = [n for n in names if len(n) == 36 and n.count("-") == 4]
++        ok(f"{len(uuids)} mission folder(s); other entries: {[n for n in names if n not in uuids]}")
++
++        temp = Path(tempfile.mkdtemp(prefix="flypath_check_"))
++        newest = None
++        for uuid in uuids:
++            kmz = f"{waypoint}/{uuid}/{uuid}.kmz"
++            step(f"stat + download {uuid}.kmz (Transfer, GetStream, Read)")
++            try:
++                info = client.stat(device, kmz)
++                local = temp / f"{uuid}.kmz"
++                client.copy_from_device_to_exact(device, kmz, str(local))
++                created = kmz_create_time(local)
++                same = info and info[1] == local.stat().st_size
++                ok(f"{uuid}.kmz: {local.stat().st_size} bytes (stat says {info and info[1]}), "
++                   f"createTime {created}, sha {digest(local)}{'' if same else '  <- SIZE MISMATCH'}")
++                if not same:
++                    failures.append(f"{uuid}: size mismatch")
++                if newest is None or created > newest[1]:
++                    newest = (uuid, created)
++            except Exception:
++                fail(f"downloading {uuid}.kmz")
++
++        if not args.write:
++            print("\nRead-only checks done. Run again with --write for the write checks.")
++            return 1 if failures else 0
++
++        # 4. Upload, download, delete in Download.
++        storage = waypoint.split("/")[0] if not waypoint.startswith("Android/") else ""
++        download_folder = "/".join(p for p in (storage, "Download") if p)
++        name = f"flypath-check-{int(time.time())}.txt"
++        source = temp / name
++        source.write_bytes(b"FlyPath MTP check, safe to delete.\n" * 50)
++        step(f"upload {download_folder}/{name} (CreateObjectWithPropertiesAndData, Write, Commit)")
++        try:
++            client.copy_to_device(str(source), device, f"{download_folder}/{name}")
++            back = temp / ("back-" + name)
++            client.copy_from_device_to_exact(device, f"{download_folder}/{name}", str(back))
++            if back.read_bytes() != source.read_bytes():
++                raise AssertionError("the file read back differs")
++            ok("upload + read back")
++            step(f"delete {download_folder}/{name} (PropVariantCollection Add, Delete)")
++            client.delete(device, f"{download_folder}/{name}")
++            if name in client.list_folder(device, download_folder):
++                raise AssertionError("still listed after delete")
++            ok("delete")
++        except Exception:
++            fail("upload / delete in Download")
++
++        # 5. Safe replace of one mission with the same bytes.
++        uuid = args.mission or (newest and newest[0])
++        if not uuid:
++            print("No mission to re-send.")
++            return 1 if failures else 0
++        kmz = f"{waypoint}/{uuid}/{uuid}.kmz"
++        original = temp / f"{uuid}.kmz"
++        step(f"re-send {uuid}.kmz with the same bytes (temporary copy, delete, SetValues rename)")
++        try:
++            if not original.exists():
++                client.copy_from_device_to_exact(device, kmz, str(original))
++            client.copy_to_device(str(original), device, kmz, overwrite=True)
++            entries = client.list_folder(device, f"{waypoint}/{uuid}")
++            after = temp / f"after-{uuid}.kmz"
++            client.copy_from_device_to_exact(device, kmz, str(after))
++            if digest(after) != digest(original):
++                raise AssertionError("the RC holds different bytes after the replace")
++            leftovers = [e for e in entries if e.endswith(wpd.TEMP_SUFFIX)]
++            if leftovers:
++                raise AssertionError(f"temporary copy left: {leftovers}")
++            ok(f"safe replace of {uuid}.kmz; folder now holds {entries}")
++            print("    Now open DJI Fly on the RC and check this mission still opens.")
++        except Exception:
++            fail(f"safe replace of {uuid}.kmz")
++        return 1 if failures else 0
++    finally:
++        step("closing the device connections (Close, Release)")
++        client.close()
++        ok("closed")
++        print(f"\n{len(failures)} failure(s)" + (f": {failures}" if failures else ""))
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.43.0
+
